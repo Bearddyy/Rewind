@@ -31,7 +31,7 @@ from rewind.messages import (
     joined_text,
     new_id,
 )
-from rewind.provider import CompletionRequest, OpenAICompatible, Provider
+from rewind.provider import CompletionRequest, Delta, OpenAICompatible, Provider
 from rewind.session import MessageEntry, Session, previous_step
 from rewind.shell import ShellResult, run_shell
 from rewind.tools.base import (
@@ -62,7 +62,14 @@ class ToolFinished:
     result: ToolMessage
 
 
-EngineEvent = ToolStarted | ToolFinished
+@dataclass(frozen=True)
+class Streaming:
+    """Part of the model's reply as it is generated (only when streaming)."""
+
+    delta: Delta
+
+
+EngineEvent = ToolStarted | ToolFinished | Streaming
 EventListener = Callable[[EngineEvent], None]
 ProviderFactory = Callable[[ModelProfile], Provider]
 
@@ -86,6 +93,8 @@ class EngineConfig:
     collapse_failed_calls: bool = True
     collapse_edit_episodes: bool = True
     trim_hints: bool = True
+    stream: bool = True
+    """Stream replies when something is subscribed to the engine's events."""
     params: Mapping[str, Any] = field(default_factory=dict[str, Any])
 
 
@@ -215,7 +224,8 @@ class Engine:
                     messages=[SystemMessage(content=self.system_prompt), *self.session.messages()],
                     tools=self.tools.schemas(),
                     params={**self.config.model.params, **self.config.params},
-                )
+                ),
+                on_delta=self._emit_delta if self.config.stream and self._listeners else None,
             )
             entry = self.session.append(completion.message, usage=completion.usage)
             if not completion.message.tool_calls:
@@ -253,6 +263,10 @@ class Engine:
         finally:
             await child.aclose()
         return reply.content
+
+    def _emit_delta(self, delta: Delta) -> None:
+        for listener in self._listeners:
+            listener(Streaming(delta))
 
     async def aclose(self) -> None:
         await self.tools.aclose()

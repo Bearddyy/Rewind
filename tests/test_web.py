@@ -83,3 +83,25 @@ def test_store_find(tmp_path: Path) -> None:
     assert store.find(first.id[:18]).id == first.id
     with pytest.raises(KeyError):
         store.find("zzz")
+
+
+def test_deltas_are_broadcast(tmp_path: Path) -> None:
+    provider = FakeProvider([says(text="streamed reply")])
+    manager = ChatManager(config(tmp_path, provider))
+
+    async def go() -> list[dict[str, object]]:
+        from rewind.messages import UserMessage
+
+        info = manager.store.create(tmp_path)
+        chat = await manager.open(info.id)
+        queue: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        chat.queues.add(queue)
+        await manager.send(chat, UserMessage.of("hi"))
+        assert chat.task is not None
+        await chat.task
+        await manager.close_all()
+        return [queue.get_nowait() for _ in range(queue.qsize())]
+
+    events = asyncio.run(go())
+    text = "".join(str(e["text"]) for e in events if e["type"] == "delta")
+    assert text.strip() == "streamed reply"

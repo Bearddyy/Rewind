@@ -13,7 +13,7 @@ from pathlib import Path
 
 from rewind import theme
 from rewind.config import ModelProfile, Settings
-from rewind.engine import Engine, EngineConfig, EngineEvent, ToolFinished, ToolStarted
+from rewind.engine import Engine, EngineConfig, EngineEvent, Streaming, ToolFinished, ToolStarted
 from rewind.messages import (
     AssistantMessage,
     ImagePart,
@@ -46,10 +46,31 @@ def short_args(call: ToolCall, limit: int = 100) -> str:
 
 
 class Printer:
+    def __init__(self) -> None:
+        self.streamed = False  # the current reply's text has been printed as it came
+        self.thinking = False
+
+    def write_stream(self, text: str) -> None:
+        if theme.enabled():
+            text = text.replace("\n", f"\x1b[K{theme.reset()}\n{theme.base()}")
+            sys.stdout.write(f"{theme.base()}{text}")
+        else:
+            sys.stdout.write(text)
+        sys.stdout.flush()
+
+    def end_stream(self) -> None:
+        if self.streamed or self.thinking:
+            sys.stdout.write(("\x1b[K" + theme.reset()) if theme.enabled() else "")
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        self.streamed = self.thinking = False
+
     def on_entry(self, entry: Entry) -> None:
         match entry:
             case MessageEntry(message=AssistantMessage() as message):
-                if message.content.strip():
+                streamed = self.streamed
+                self.end_stream()
+                if message.content.strip() and not streamed:
                     out()
                     out(message.content.strip())
             case CutEntry():
@@ -65,6 +86,17 @@ class Printer:
 
     def on_event(self, event: EngineEvent) -> None:
         match event:
+            case Streaming(delta=delta):
+                if delta.kind == "text":
+                    text = delta.text
+                    if not self.streamed:
+                        self.write_stream("\n\n" if self.thinking else "\n")
+                        self.streamed = True
+                        text = text.lstrip("\n")
+                    self.write_stream(text)
+                elif delta.kind == "reasoning" and not self.thinking and not self.streamed:
+                    self.thinking = True
+                    self.write_stream(theme.paint("░ thinking…", theme.MUTED))
             case ToolStarted(call=call):
                 out(
                     theme.paint(f"▓▒░ {call.name} ", theme.ACCENT)

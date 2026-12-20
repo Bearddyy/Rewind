@@ -29,6 +29,7 @@ from rewind.engine import (
     EngineConfig,
     EngineEvent,
     ProviderFactory,
+    Streaming,
     ToolFinished,
     ToolStarted,
 )
@@ -113,6 +114,8 @@ class Chat:
                 self.broadcast({"type": "tool_started", "call": call.model_dump()})
             case ToolFinished(call=call):
                 self.broadcast({"type": "tool_finished", "call_id": call.id})
+            case Streaming(delta=delta):
+                self.broadcast({"type": "delta", "kind": delta.kind, "text": delta.text})
 
 
 @dataclass

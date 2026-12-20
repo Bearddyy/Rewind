@@ -168,6 +168,8 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
 .tool.pending > summary .bars { animation: dither 0.6s steps(3) infinite; }
 .tool .result.error { border-color: var(--accent-ink); color: #ffd0d0; }
 .tool .args-full { color: var(--muted); }
+.cursor { color: var(--cyan); animation: blink 0.8s steps(2) infinite; margin-left: 1px; }
+.live .text p:last-of-type { display: inline; }
 .synthetic { color: var(--cyan); font-size: 12px; margin-left: 6px; }
 .rewind-note {
   border: 1px dashed var(--cyan);

@@ -13,6 +13,7 @@ const state = {
   running: false,
   error: null,
   activeTool: null,
+  live: null, // reply being streamed: {content, reasoning, tools: []}
   source: null,
   pending: [], // images waiting to be sent: {media_type, data, url}
   defaultCwd: "",
@@ -240,7 +241,55 @@ function renderTranscript() {
   }
   if (!nodes.length) nodes.push(el("div", { class: "msg", style: "color: var(--muted)" }, "New chat. Say something."));
   box.replaceChildren(...nodes);
+  if (state.live) box.append(liveNode());
   if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+// The reply being streamed is drawn in its own node, redrawn at most once a frame.
+let liveFrame = 0;
+
+function liveNode() {
+  const live = state.live;
+  const node = el("div", { class: "msg assistant live", id: "live" });
+  if (live.reasoning) {
+    const tail = live.reasoning.length > 600 ? `…${live.reasoning.slice(-600)}` : live.reasoning;
+    node.append(el("details", { class: "thinking", open: "" }, el("summary"), el("div", { text: tail })));
+  }
+  if (live.content) {
+    const text = el("div", { class: "text" });
+    text.innerHTML = markdown(live.content);
+    text.append(el("span", { class: "cursor", text: "█" }));
+    node.append(text);
+  }
+  for (const name of live.tools) {
+    node.append(
+      el(
+        "details",
+        { class: "tool pending" },
+        el("summary", {}, el("span", { class: "bars", text: "▓▒░ " }), el("span", { class: "name", text: name }))
+      )
+    );
+  }
+  if (!live.reasoning && !live.content && !live.tools.length) node.append(el("span", { class: "cursor", text: "█" }));
+  return node;
+}
+
+function scheduleLive() {
+  if (liveFrame) return;
+  liveFrame = requestAnimationFrame(() => {
+    liveFrame = 0;
+    const box = $("#transcript");
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    const old = document.getElementById("live");
+    if (!state.live) {
+      old?.remove();
+      return;
+    }
+    const node = liveNode();
+    if (old) old.replaceWith(node);
+    else box.append(node);
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  });
 }
 
 function renderCall(call, resultEntry, synthetic) {
@@ -345,7 +394,16 @@ function openSession(id) {
 
 function handle(event) {
   switch (event.type) {
+    case "delta": {
+      const live = (state.live ??= { content: "", reasoning: "", tools: [] });
+      if (event.kind === "text") live.content += event.text;
+      else if (event.kind === "reasoning") live.reasoning += event.text;
+      else if (event.kind === "tool_call") live.tools.push(event.text);
+      scheduleLive();
+      break;
+    }
     case "snapshot":
+      state.live = null;
       state.view = event.view;
       state.info = event.info;
       state.running = event.running;
@@ -353,6 +411,7 @@ function handle(event) {
       renderAll();
       break;
     case "entry":
+      if (event.entry.message.role === "assistant") state.live = null;
       state.view.push(event.entry);
       if (event.entry.message.role === "tool") state.activeTool = null;
       renderTranscript();
@@ -379,6 +438,7 @@ function handle(event) {
         if (index >= 0) state.sessions[index] = { ...state.sessions[index], ...event.info };
       }
       if (event.type === "turn") {
+        if (!event.running) state.live = null;
         state.running = event.running;
         state.error = event.error;
         state.activeTool = null;

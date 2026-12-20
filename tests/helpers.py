@@ -7,7 +7,7 @@ from pathlib import Path
 from rewind.config import ModelProfile
 from rewind.engine import Engine, EngineConfig
 from rewind.messages import AssistantMessage, Message, ToolCall, ToolMessage, joined_text, new_id
-from rewind.provider import Completion, CompletionRequest, Provider
+from rewind.provider import Completion, CompletionRequest, Delta, DeltaListener, Provider
 from rewind.session import Session
 from rewind.tools import ToolSet  # importing the package registers built-ins
 
@@ -21,12 +21,20 @@ class FakeProvider:
         self.replies = list(replies)
         self.requests: list[CompletionRequest] = []
 
-    async def complete(self, request: CompletionRequest) -> Completion:
+    async def complete(
+        self, request: CompletionRequest, on_delta: DeltaListener | None = None
+    ) -> Completion:
         self.requests.append(request)
         if not self.replies:
             raise AssertionError("model asked for more replies than scripted")
         reply = self.replies.pop(0)
-        return Completion(reply if isinstance(reply, AssistantMessage) else reply())
+        message = reply if isinstance(reply, AssistantMessage) else reply()
+        if on_delta is not None:
+            for word in message.content.split(" "):
+                on_delta(Delta("text", word + " "))
+            for call in message.tool_calls:
+                on_delta(Delta("tool_call", call.name))
+        return Completion(message)
 
     async def aclose(self) -> None:
         pass

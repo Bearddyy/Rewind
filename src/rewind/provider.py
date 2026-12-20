@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -50,8 +50,25 @@ class Completion:
     finish_reason: str | None = None
 
 
+@dataclass(frozen=True)
+class Delta:
+    """A piece of a reply as it streams in."""
+
+    kind: Literal["text", "reasoning", "tool_call"]
+    text: str
+    """For tool_call: the tool's name, sent once when the call starts."""
+
+
+DeltaListener = Callable[[Delta], None]
+
+
 class Provider(Protocol):
-    async def complete(self, request: CompletionRequest) -> Completion: ...
+    async def complete(
+        self, request: CompletionRequest, on_delta: DeltaListener | None = None
+    ) -> Completion:
+        """Run the request. With ``on_delta`` the reply is streamed into it as it
+        arrives; the returned completion is the same either way."""
+        ...
 
     async def aclose(self) -> None: ...
 
@@ -80,7 +97,9 @@ class OpenAICompatible:
     def from_profile(cls, profile: ModelProfile) -> OpenAICompatible:
         return cls(profile.base_url, api_key=profile.api_key, send_reasoning=profile.send_reasoning)
 
-    async def complete(self, request: CompletionRequest) -> Completion:
+    async def complete(
+        self, request: CompletionRequest, on_delta: DeltaListener | None = None
+    ) -> Completion:
         body: JsonObject = {
             "model": request.model,
             "messages": to_wire(request.messages, send_reasoning=self._send_reasoning),
@@ -98,13 +117,153 @@ class OpenAICompatible:
                 }
                 for t in request.tools
             ]
-        response = await self._client.post("/chat/completions", json=body)
-        if response.status_code >= 400:
-            raise ProviderError(f"HTTP {response.status_code}: {response.text[:2000]}")
-        return parse_completion(response.json())
+        if on_delta is None:
+            response = await self._client.post("/chat/completions", json=body)
+            if response.status_code >= 400:
+                raise ProviderError(f"HTTP {response.status_code}: {response.text[:2000]}")
+            return parse_completion(response.json())
+        body["stream"] = True
+        body["stream_options"] = {"include_usage": True}
+        try:
+            return await self._stream(body, on_delta)
+        except _StreamOptionsRejected:
+            del body["stream_options"]  # some servers only know plain streaming
+            return await self._stream(body, on_delta)
+
+    async def _stream(self, body: JsonObject, on_delta: DeltaListener) -> Completion:
+        state = StreamState()
+        async with self._client.stream("POST", "/chat/completions", json=body) as response:
+            if response.status_code >= 400:
+                text = (await response.aread()).decode(errors="replace")
+                if "stream_options" in body and "stream_options" in text:
+                    raise _StreamOptionsRejected
+                raise ProviderError(f"HTTP {response.status_code}: {text[:2000]}")
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(chunk, dict):
+                    state.feed(chunk, on_delta)  # pyright: ignore[reportUnknownArgumentType]
+        return parse_completion(state.as_response())
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+
+class _StreamOptionsRejected(Exception):
+    pass
+
+
+class _ChunkFunction(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    name: str | None = None
+    arguments: str | None = None
+
+
+class _ChunkToolCall(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    index: int = 0
+    id: str | None = None
+    function: _ChunkFunction = _ChunkFunction()
+
+
+class _ChunkDelta(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    content: str | None = None
+    reasoning_content: str | None = None
+    reasoning: str | None = None
+    tool_calls: list[_ChunkToolCall] | None = None
+
+
+class _ChunkChoice(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    delta: _ChunkDelta = _ChunkDelta()
+    finish_reason: str | None = None
+
+
+class _Chunk(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    choices: list[_ChunkChoice] = []
+    usage: dict[str, Any] | None = None
+    timings: dict[str, Any] | None = None
+
+
+@dataclass
+class _PartialCall:
+    id: str | None = None
+    name: str = ""
+    arguments: list[str] = field(default_factory=list[str])
+
+
+class StreamState:
+    """Accumulates streamed chunks into the shape of a non-streamed response."""
+
+    def __init__(self) -> None:
+        self.content: list[str] = []
+        self.reasoning: list[str] = []
+        self.calls: dict[int, _PartialCall] = {}
+        self.finish_reason: str | None = None
+        self.usage: dict[str, Any] | None = None
+        self.timings: dict[str, Any] | None = None
+
+    def feed(self, data: JsonObject, on_delta: DeltaListener) -> None:
+        try:
+            chunk = _Chunk.model_validate(data)
+        except ValidationError:
+            return
+        if chunk.usage:
+            self.usage = chunk.usage
+        if chunk.timings:
+            self.timings = chunk.timings
+        for choice in chunk.choices[:1]:
+            delta = choice.delta
+            if choice.finish_reason:
+                self.finish_reason = choice.finish_reason
+            reasoning = delta.reasoning_content or delta.reasoning
+            if reasoning:
+                self.reasoning.append(reasoning)
+                on_delta(Delta("reasoning", reasoning))
+            if delta.content:
+                self.content.append(delta.content)
+                on_delta(Delta("text", delta.content))
+            for call in delta.tool_calls or []:
+                partial = self.calls.setdefault(call.index, _PartialCall())
+                if call.id:
+                    partial.id = call.id
+                # Servers send the name once or repeat it on every chunk; keep the first.
+                if call.function.name and not partial.name:
+                    partial.name = call.function.name
+                    on_delta(Delta("tool_call", call.function.name))
+                if call.function.arguments:
+                    partial.arguments.append(call.function.arguments)
+
+    def as_response(self) -> JsonObject:
+        message: JsonObject = {
+            "content": "".join(self.content) or None,
+            "reasoning_content": "".join(self.reasoning) or None,
+        }
+        if self.calls:
+            message["tool_calls"] = [
+                {
+                    "id": call.id,
+                    "function": {"name": call.name, "arguments": "".join(call.arguments)},
+                }
+                for _, call in sorted(self.calls.items())
+            ]
+        response: JsonObject = {
+            "choices": [{"message": message, "finish_reason": self.finish_reason}]
+        }
+        if self.usage is not None:
+            response["usage"] = self.usage
+        if self.timings is not None:
+            response["timings"] = self.timings
+        return response
 
 
 def to_wire(messages: Sequence[Message], *, send_reasoning: bool = True) -> list[JsonObject]:

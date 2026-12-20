@@ -64,3 +64,50 @@ def test_clip_output_keeps_error_lines_from_the_middle(tmp_path: Path) -> None:
     assert "ok 0" in clipped and "ok 999" in clipped and "ok 500" not in clipped
     assert "ERROR: something broke" in clipped
     assert saved.read_text().count("\n") == 999
+
+
+def test_streaming_accumulates_text_reasoning_and_tool_calls() -> None:
+    import asyncio
+
+    import httpx
+
+    from rewind.provider import CompletionRequest, Delta, OpenAICompatible
+
+    chunks: list[dict[str, object]] = [
+        {"choices": [{"delta": {"reasoning_content": "hmm "}}]},
+        {"choices": [{"delta": {"content": "Hel"}}]},
+        {"choices": [{"delta": {"content": "lo"}}]},
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "t1", "function": {"name": "bash", "arguments": '{"comm'}}
+        ]}}]},
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"name": "bash", "arguments": 'and": "ls"}'}}
+        ]}}]},
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+        {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 3}},
+    ]  # fmt: skip
+    sent: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        body = json.loads(request.content)
+        sent.append(body)
+        if "stream_options" in body:
+            return httpx.Response(400, text="unknown field stream_options")
+        lines = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+        return httpx.Response(200, text=lines, headers={"content-type": "text/event-stream"})
+
+    client = httpx.AsyncClient(base_url="http://x", transport=httpx.MockTransport(handler))
+    provider = OpenAICompatible("http://x", client=client)
+    deltas: list[Delta] = []
+    completion = asyncio.run(
+        provider.complete(CompletionRequest(model="m", messages=[]), on_delta=deltas.append)
+    )
+    assert len(sent) == 2 and "stream_options" not in sent[1]  # retried without it
+    assert completion.message.content == "Hello"
+    assert completion.message.reasoning == "hmm "
+    assert completion.message.tool_calls[0].arguments == '{"command": "ls"}'
+    assert completion.message.tool_calls[0].name == "bash"
+    assert completion.usage is not None and completion.usage.completion_tokens == 3
+    assert [d.kind for d in deltas] == ["reasoning", "text", "text", "tool_call"]
