@@ -137,6 +137,12 @@ function markdown(source) {
   return out.join("");
 }
 
+function markdownNode(source) {
+  const node = el("div", { class: "md" });
+  node.innerHTML = markdown(source);
+  return node;
+}
+
 function textOf(parts) {
   return parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
 }
@@ -291,7 +297,7 @@ function renderEntry(entry, results, top) {
   const node = el("div", { class: `msg assistant${summary ? " summary" : ""}` });
   if (summary) node.append(el("div", { class: "who", text: "⟲ summary" }));
   if (m.reasoning) {
-    node.append(el("details", { class: "thinking" }, el("summary"), el("div", { text: m.reasoning })));
+    node.append(el("details", { class: "thinking" }, el("summary"), markdownNode(m.reasoning)));
   }
   if (m.content.trim()) {
     const text = el("div", { class: "text" });
@@ -341,7 +347,7 @@ function liveNode() {
   const node = el("div", { class: "msg assistant live", id: "live" });
   if (live.reasoning) {
     const tail = live.reasoning.length > 600 ? `…${live.reasoning.slice(-600)}` : live.reasoning;
-    node.append(el("details", { class: "thinking", open: "" }, el("summary"), el("div", { text: tail })));
+    node.append(el("details", { class: "thinking", open: "" }, el("summary"), markdownNode(tail)));
   }
   if (live.content) {
     const text = el("div", { class: "text" });
