@@ -371,7 +371,7 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
 }
 #input:focus { border-color: var(--cyan); }
 #input::placeholder { color: var(--muted); }
-.send, .stop { flex: none; }
+.send, .stop { flex: none; height: calc(1.5em + 20px); } /* = a one-line #input */
 .stop { border-color: var(--accent); color: var(--accent); }
 .stop:hover { background: var(--accent); color: var(--bg); }
 #attachments { display: flex; gap: 8px; flex-wrap: wrap; max-width: 900px; margin: 0 auto; }
