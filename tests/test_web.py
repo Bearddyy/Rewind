@@ -41,9 +41,31 @@ def test_rest_lifecycle(tmp_path: Path) -> None:
         listed = client.get("/api/sessions").json()["sessions"]
         assert [s["id"] for s in listed] == [created["id"]]
         assert client.post(f"/api/sessions/{created['id']}/messages", json={}).status_code == 400
-        assert client.delete(f"/api/sessions/{created['id']}").status_code == 200
+        assert client.post(f"/api/sessions/{created['id']}/archive").status_code == 200
         assert client.get("/api/sessions").json()["sessions"] == []
         assert (tmp_path / "data" / "sessions" / "archive" / f"{created['id']}.meta.json").exists()
+
+
+def test_delete_removes_a_chat_for_good(tmp_path: Path) -> None:
+    provider = FakeProvider([says(text="hi")])
+    app = create_app(config(tmp_path, provider))
+    sessions = tmp_path / "data" / "sessions"
+    with TestClient(app) as client:
+        chat = client.post("/api/sessions", json={}).json()
+        client.post(f"/api/sessions/{chat['id']}/messages", json={"text": "hello"})
+        app.state.manager.store.root.joinpath(chat["id"]).mkdir(exist_ok=True)  # scratch dir
+        assert client.delete(f"/api/sessions/{chat['id']}").status_code == 200
+        assert client.get("/api/sessions").json()["sessions"] == []
+        assert not list(sessions.glob(f"{chat['id']}*"))
+        assert client.delete(f"/api/sessions/{chat['id']}").status_code == 404
+
+
+def test_delete_refuses_a_chat_open_elsewhere(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "data")
+    info = store.create(tmp_path)
+    with store.lock(info.id), pytest.raises(SessionLocked):
+        store.delete(info.id)
+    assert store.get(info.id).id == info.id
 
 
 def test_chat_turn_titles_and_locks(tmp_path: Path) -> None:

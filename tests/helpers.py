@@ -31,6 +31,9 @@ class FakeProvider:
         reply = self.replies.pop(0)
         message = reply if isinstance(reply, AssistantMessage) else reply()
         if on_delta is not None:
+            reasoning = message.reasoning or ""
+            for start in range(0, len(reasoning), 40):
+                on_delta(Delta("reasoning", reasoning[start : start + 40]))
             for word in message.content.split(" "):
                 on_delta(Delta("text", word + " "))
             for call in message.tool_calls:

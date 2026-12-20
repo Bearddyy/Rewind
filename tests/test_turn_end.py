@@ -310,3 +310,74 @@ def test_reflection_without_keep_reply_is_declined(tmp_path: Path) -> None:
     )
     before = turn_then_settle(engine)
     assert [e.id for e in engine.session.view] == before
+
+
+def test_keep_reply_drops_only_the_thinking_of_a_tool_less_turn(tmp_path: Path) -> None:
+    engine, _ = reflecting(
+        tmp_path,
+        [
+            AssistantMessage(content="```\n( o )( o )\n```", reasoning="drafting " * 300),
+            says(call("rewind", to="drop_work", summary="Drew the art above.", keep_reply=True)),
+        ],
+    )
+    turn_then_settle(engine, "draw something")
+    messages = engine.session.messages()
+    assert shape(messages) == ["U", "A:rewind", "T:rewind", "A"]
+    reply = last_reply(engine)
+    assert reply.content == "```\n( o )( o )\n```" and reply.reasoning is None
+    assert "Summary: Drew the art above." in tool_text(messages[2])
+
+
+def test_check_that_thinks_past_the_cap_is_dropped(tmp_path: Path) -> None:
+    engine, provider = reflecting(
+        tmp_path,
+        [
+            says(call("bash", command="true")),
+            says(text="Done."),
+            AssistantMessage(
+                content="",
+                reasoning="hmm " * 400,  # ~400 tokens of thinking
+                tool_calls=(call("rewind", to="drop_work", summary="s", keep_reply=False),),
+            ),
+        ],
+        reflect_thinking_cap=100,
+    )
+    before = turn_then_settle(engine)
+    assert len(provider.requests) == 3
+    assert [e.id for e in engine.session.view] == before
+
+
+def test_the_cap_does_not_count_the_answer(tmp_path: Path) -> None:
+    engine, _ = reflecting(
+        tmp_path,
+        [
+            says(call("bash", command="true")),
+            says(text="Done."),
+            AssistantMessage(
+                content="long answer " * 300,
+                reasoning="short",
+                tool_calls=(call("rewind", to="drop_work", summary="Did it.", keep_reply=False),),
+            ),
+        ],
+        reflect_thinking_cap=100,
+    )
+    turn_then_settle(engine)
+    assert last_reply(engine).content.startswith("Did it.")
+
+
+def test_cancelling_settle_does_not_swallow_the_cancel(tmp_path: Path) -> None:
+    engine = slow_engine(
+        tmp_path, [says(call("bash", command="true")), says(text="done")], delay=30
+    )
+
+    async def go() -> bool:
+        await engine.run("first")
+        try:
+            await asyncio.wait_for(engine.settle(), 0.05)
+        except TimeoutError:
+            return True
+        finally:
+            await engine.cancel_reflection()
+        return False
+
+    assert run(go())

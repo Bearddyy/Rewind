@@ -279,7 +279,7 @@ def create_app(config: ServerConfig) -> Starlette:
             chat.broadcast({"type": "info", "info": info.model_dump()})
         return _json(manager.summary(info))
 
-    async def delete_session(request: Request) -> Response:
+    async def archive_session(request: Request) -> Response:
         session_id = request.path_params["session_id"]
         try:
             manager.store.get(session_id)
@@ -288,6 +288,17 @@ def create_app(config: ServerConfig) -> Starlette:
         await manager.close(session_id)
         manager.store.archive(session_id)
         return _json({"archived": session_id})
+
+    async def delete_session(request: Request) -> Response:
+        session_id = request.path_params["session_id"]
+        await manager.close(session_id)
+        try:
+            manager.store.delete(session_id)
+        except KeyError:
+            return _error("no such session", 404)
+        except SessionLocked as exc:
+            return _error(str(exc), 423)
+        return _json({"deleted": session_id})
 
     async def post_message(request: Request) -> Response:
         chat = await _chat(request)
@@ -364,6 +375,7 @@ def create_app(config: ServerConfig) -> Starlette:
         Route("/api/sessions", create_session, methods=["POST"]),
         Route("/api/sessions/{session_id}", rename_session, methods=["PATCH"]),
         Route("/api/sessions/{session_id}", delete_session, methods=["DELETE"]),
+        Route("/api/sessions/{session_id}/archive", archive_session, methods=["POST"]),
         Route("/api/sessions/{session_id}/messages", post_message, methods=["POST"]),
         Route("/api/sessions/{session_id}/interrupt", interrupt, methods=["POST"]),
         Route("/api/sessions/{session_id}/events", events, methods=["GET"]),

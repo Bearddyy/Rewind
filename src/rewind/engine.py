@@ -81,7 +81,7 @@ class Streaming:
 class Reflection:
     """The end-of-turn rewind check: started, then applied, declined or cancelled."""
 
-    state: Literal["started", "applied", "declined", "cancelled"]
+    state: Literal["started", "applied", "declined", "capped", "cancelled"]
 
 
 EngineEvent = ToolStarted | ToolFinished | Streaming | Reflection
@@ -125,6 +125,11 @@ class EngineConfig:
     """Count the model's reasoning towards ``reflect_min_tokens``."""
     reflect_grace: float = 1.0
     """Seconds a new user message waits for a running reflection before cancelling it."""
+    reflect_thinking_cap: int = 2000
+    """Estimated tokens of thinking the check may do before it is dropped (as declined).
+
+    Only thinking counts: once the answer or tool call starts, there is no limit. 0: off.
+    """
     params: Mapping[str, Any] = field(default_factory=dict[str, Any])
 
 
@@ -312,11 +317,13 @@ class Engine:
     # -- end-of-turn reflection ---------------------------------------------------
 
     async def settle(self) -> None:
-        """Wait for a background reflection to finish (tests and evals use this)."""
+        """Wait for a background reflection to finish (tests and evals use this).
+
+        Cancelling the caller cancels only the wait, not the reflection.
+        """
         task = self._reflection
         if task is not None:
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await asyncio.wait({task})
 
     @property
     def reflecting(self) -> bool:
@@ -365,7 +372,7 @@ class Engine:
             UserMessage.of(prompts.REFLECT.format(points=points)), tags=(REFLECTION_TAG,)
         )
         self._emit(Reflection("started"))
-        outcome: Literal["applied", "declined", "cancelled"] = "declined"
+        outcome: Literal["applied", "declined", "capped", "cancelled"] = "declined"
         try:
             completion = await self.provider.complete(
                 CompletionRequest(
@@ -373,7 +380,8 @@ class Engine:
                     messages=[SystemMessage(content=self.system_prompt), *session.messages()],
                     tools=self.tools.schemas(),  # unchanged, so the prompt cache still holds
                     params={**self.config.model.params, **self.config.params},
-                )
+                ),
+                on_delta=_ThinkingCap(self.config.reflect_thinking_cap),
             )
             answer = session.append(
                 completion.message, usage=completion.usage, tags=(REFLECTION_TAG,)
@@ -383,6 +391,8 @@ class Engine:
         except asyncio.CancelledError:
             outcome = "cancelled"
             raise
+        except ThinkingCapReached:
+            outcome = "capped"
         except Exception:
             outcome = "declined"
         finally:
@@ -419,13 +429,23 @@ class Engine:
             return False
         log = self.session.entries
         if args.keep_reply:
-            if cut >= reply_index:  # only the reply would go, and it is to be kept
-                return False
+            # The reply's text stays as sent; its thinking goes with the rest.
+            reply = view[reply_index]
+            message = reply.message
+            assert isinstance(message, AssistantMessage)
             removed = list(view[cut:reply_index])
+            gone = list(removed)
+            if message.reasoning:
+                thinking = AssistantMessage(content="", reasoning=message.reasoning)
+                gone.append(MessageEntry(id=reply.id, message=thinking))
+            if not gone:
+                return False  # nothing to remove
             replacement = await rewind_tool.rewound_step(
-                self.tools, removed, answer, call, summary, to=to, stop=False, log=log
+                self.tools, gone, answer, call, summary, to=to, stop=False, log=log
             )
-            replacement.append(view[reply_index])
+            kept = message.model_copy(update={"reasoning": None})
+            replacement.append(MessageEntry(id=reply.id, message=kept, tags=reply.tags))
+            removed.append(reply)
         else:
             removed = list(view[cut:turn_end])
             replacement = await rewind_tool.rewound_step(
@@ -650,3 +670,28 @@ class Engine:
 
 def _human(tokens: int) -> str:
     return f"{tokens / 1000:.1f}k" if tokens >= 1000 else str(tokens)
+
+
+class ThinkingCapReached(Exception):
+    """The end-of-turn check thought for longer than ``reflect_thinking_cap``."""
+
+
+class _ThinkingCap:
+    """Delta listener that stops a streamed request once thinking passes a cap.
+
+    Raising here ends the stream (and the HTTP request) at once. Only thinking
+    is counted: from the first answer text or tool call on, nothing is.
+    """
+
+    def __init__(self, cap_tokens: int) -> None:
+        self.cap_chars = cap_tokens * 4  # the same chars/4 estimate as elsewhere
+        self.chars = 0
+        self.answering = False
+
+    def __call__(self, delta: Delta) -> None:
+        if delta.kind != "reasoning":
+            self.answering = True
+        elif not self.answering and self.cap_chars:
+            self.chars += len(delta.text)
+            if self.chars > self.cap_chars:
+                raise ThinkingCapReached

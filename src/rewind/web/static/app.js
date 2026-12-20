@@ -202,6 +202,7 @@ function renderHeader() {
   $("#title").textContent = state.info?.title || (state.current ? "untitled" : "Rewind.");
   $("#cwd").textContent = state.info?.cwd || "";
   $("#archive").hidden = !state.current;
+  $("#delete").hidden = !state.current;
   const saved = $("#saved");
   saved.hidden = !state.current;
   const text = `⟲ ${tokens(Math.max(0, state.saved))} saved`;
@@ -589,7 +590,20 @@ async function renameChat() {
 async function archiveChat() {
   if (!state.current) return;
   if (!confirm(`Archive "${state.info?.title || "untitled"}"? It moves to sessions/archive.`)) return;
-  await api("DELETE", `/api/sessions/${state.current}`);
+  await api("POST", `/api/sessions/${state.current}/archive`);
+  openSession(null);
+  await loadSessions();
+}
+
+async function deleteChat() {
+  if (!state.current) return;
+  if (!confirm(`Delete "${state.info?.title || "untitled"}" for good? This can't be undone.`)) return;
+  try {
+    await api("DELETE", `/api/sessions/${state.current}`);
+  } catch (error) {
+    alert(error.message);
+    return;
+  }
   openSession(null);
   await loadSessions();
 }
@@ -688,8 +702,10 @@ function renderAttachments() {
 $("#composer").addEventListener("submit", send);
 $("#stop").addEventListener("click", stop);
 $("#new-chat").addEventListener("click", newChat);
+$(".brand .logo").addEventListener("click", () => openSession(null)); // back to the splash
 $("#title").addEventListener("click", renameChat);
 $("#archive").addEventListener("click", archiveChat);
+$("#delete").addEventListener("click", deleteChat);
 $("#menu").addEventListener("click", () => document.getElementById("app").classList.toggle("drawer"));
 $("#file").addEventListener("change", (event) => {
   addFiles(event.target.files);

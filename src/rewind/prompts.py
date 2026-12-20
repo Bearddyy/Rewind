@@ -32,15 +32,20 @@ _REWIND = """\
 Your context is the conversation. rewind edits it, and you run it.
 - rewind keeps the point you pick and removes everything after it: thinking, tool calls and \
 results, replies, user messages. Your summary takes its place. Nothing else survives.
+- Earlier rewinds can be rewound over like anything else; carry over what still matters.
 - The summary is all you keep. Make it terse; every word earns its keep. Results, answers, \
-facts you will need, what the user still wants. Keep exact text only where it matters. \
-Your tool calls are listed for you, not their results, so don't repeat them.
+facts you will need, what the user still wants. If you were asked to do or answer \
+something, restate the answer. Keep exact text only where it matters. Your tool calls are \
+listed for you, not their results, so don't repeat them.
 - Before replying, ask: can I say what this work produced in a line or two? If so, rewind \
 past it (drop_work), unless you need exact text from it. Same for finished detours and dead \
 ends.
 - Output you only needed to check: rewind(to="trim_last", summary="ok") with your next call.
 - User asks to go back, undo or forget: rewind() lists points, then rewind(to=ID, \
-summary=...). The point stays; to drop it too, pick the one above.
+summary=...). The point stays; to drop it too, pick the one above. Going back to a reply: \
+pick that reply. It stays as is and your summary follows it as a short note, so don't \
+repeat what it shows.
+- The user sees the same conversation, with rewound parts collapsed.
 - Rewinding past the user's latest message, or then="stop", ends your turn. The summary is \
 your reply.
 - Files, packages and processes are untouched.
@@ -56,8 +61,9 @@ PLAIN = "\n".join([_HEADER, _TOOLS, _FOOTER])
 
 REFLECT = """\
 [Rewind. engine, not the user] Turn over, reply sent. Rewind it before the next message? \
-Everything after the point goes. keep_reply is required: true keeps your reply as sent, \
-after the summary; false and the summary replaces it, so it must hold what the user needs.
+Everything after the point goes. keep_reply is required: true keeps your reply's text as \
+sent, after the summary (its thinking goes); false and the summary replaces it. If you were \
+asked to do or answer something, restate the answer in the summary.
 To rewind: call rewind with a point below (or drop_work), keep_reply and a terse summary. \
 To keep it all: answer "no".
 

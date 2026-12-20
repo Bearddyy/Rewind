@@ -149,6 +149,8 @@ def test_rewind_to_point_and_menu(tmp_path: Path) -> None:
     assert "echo two" in note and "echo one" not in note
     menu_text = tool_text(provider.requests[3].messages[-1])
     assert "Rewind points" in menu_text and "bash(echo one)" in menu_text
+    assert "Back to the plan." in menu_text  # the footer comes with the list, goes with the rewind
+    assert not any("Back to the plan." in tool_text(m) for m in messages if m.role == "tool")
 
 
 def test_trim_last_alongside_next_call(tmp_path: Path) -> None:

@@ -27,6 +27,11 @@ MENU_LIMIT = 60
 SUMMARY_TAG = "rewind-summary"
 """Tag on the reply a turn-ending rewind leaves in place of the removed work."""
 MIN_PREFIX = 4
+MENU_FOOTER = (
+    "Pick the last thing to keep. A reply stays as is; don't repeat it in the summary.\n"
+    'e.g. back to the plan: rewind(to=<the plan reply\'s id>, summary="Back to the plan.")'
+)
+"""Shown under the points list only; the rewind that follows removes it with the rest."""
 MAX_LISTED_CALLS = 30
 REPEAT_WARNING_AT = 3
 KEY_TAG = "rewind-key:"
@@ -54,17 +59,18 @@ class RewindParams(ToolParams):
     keep_reply: bool | None = Field(
         default=None,
         description=(
-            "End-of-turn check only, and required there. true: your last reply stays as sent, "
-            "after the summary. false: the summary replaces it, so whatever the user needs from "
-            "it must be in the summary."
+            "End-of-turn check only, and required there. true: your last reply's text stays as "
+            "sent, after the summary; its thinking goes. false: the summary replaces the reply, "
+            "so whatever the user needs from it must be in the summary."
         ),
     )
     summary: str | None = Field(
         default=None,
         description=(
             "Required unless listing. Your only memory of what goes. Terse: results, facts you "
-            "will need, what the user still wants. Your tool calls are listed for you; their "
-            "results are not. For trim_last a word will do, e.g. 'ok'."
+            "will need, what the user still wants. If you were asked to do or answer something, "
+            "restate the answer. Your tool calls are listed for you; their results are not. For "
+            "trim_last a word will do, e.g. 'ok'."
         ),
     )
 
@@ -84,7 +90,10 @@ class Rewind(Tool[RewindParams]):
         view = ctx.session.view
         current = ctx.session.index(ctx.step.id)
         if to in ("", "list_all"):
-            return ToolResult.text(menu(view, current, None if to == "list_all" else MENU_LIMIT))
+            points = menu(view, current, None if to == "list_all" else MENU_LIMIT)
+            if points.startswith("Rewind points"):
+                points += "\n" + MENU_FOOTER
+            return ToolResult.text(points)
         summary = (args.summary or "").strip()
         if not summary:
             return ToolResult.error("summary is required (it is your memory of what is removed)")

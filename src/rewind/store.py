@@ -110,6 +110,24 @@ class SessionStore:
         if scratch.is_dir():
             shutil.move(scratch, target / session_id)
 
+    def delete(self, session_id: str) -> None:
+        """Remove a chat for good: log, meta, lock and scratch files.
+
+        Raises :class:`SessionLocked` if another process has it open.
+        """
+        self.get(session_id)  # KeyError if there is no such chat
+        fd = self.hold(session_id)
+        try:
+            for path in self.root.glob(f"{session_id}.*"):
+                if path.suffix != ".lock":
+                    path.unlink()
+            scratch = self.root / session_id
+            if scratch.is_dir():
+                shutil.rmtree(scratch)
+        finally:
+            os.close(fd)
+        (self.root / f"{session_id}.lock").unlink(missing_ok=True)
+
     @contextmanager
     def lock(self, session_id: str) -> Generator[None]:
         handle = self.hold(session_id)
