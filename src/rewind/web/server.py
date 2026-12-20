@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import json
 import os
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -24,6 +24,16 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from rewind import copilot
+from rewind.agents import (
+    ENDED,
+    AgentEngineEvent,
+    AgentEntry,
+    AgentIngested,
+    AgentStarted,
+    AgentStatus,
+    PoolEvent,
+    SubAgent,
+)
 from rewind.config import ModelProfile, Settings, Thinking
 from rewind.engine import (
     Engine,
@@ -99,8 +109,12 @@ class Chat:
         self.error: str | None = None
         self.queues: set[asyncio.Queue[dict[str, Any]]] = set()
         self.timeline = Timeline.of(session)
+        self.agent_timelines: dict[str, Timeline] = {}
+        self.on_agent_ended: Callable[[], None] = lambda: None
+        """Set by the manager: wake the idle main agent with a sub-agent's result."""
         session.subscribe(self._on_entry)
         engine.subscribe(self._on_event)
+        engine.agents.subscribe(self._on_agent)
 
     @property
     def running(self) -> bool:
@@ -119,6 +133,9 @@ class Chat:
             "running": self.running,
             "reflecting": self.engine.reflecting,
             "reviewing": self.engine.reviewing,
+            "agents": [
+                self._agent_json(a) for a in self.engine.agents.agents.values() if not a.ingested
+            ],
             "error": self.error,
         }
 
@@ -138,6 +155,74 @@ class Chat:
                         "saved": self.timeline.saved,
                     }
                 )
+
+    def _agent_json(self, agent: SubAgent) -> dict[str, Any]:
+        timeline = self.agent_timelines.get(agent.id)
+        return {
+            **agent.info(),
+            "items": timeline.to_json() if timeline else [],
+            "saved": timeline.saved if timeline else 0,
+        }
+
+    def _on_agent(self, event: PoolEvent) -> None:
+        agent = event.agent
+        match event:
+            case AgentStarted():
+                self.agent_timelines[agent.id] = Timeline.of(agent.engine.session)
+                self.broadcast({"type": "agent_started", "agent": self._agent_json(agent)})
+            case AgentEntry(entry=entry):
+                timeline = self.agent_timelines.get(agent.id)
+                fold = timeline.apply(entry) if timeline else None
+                match entry:
+                    case MessageEntry():
+                        self.broadcast(
+                            {
+                                "type": "agent_entry",
+                                "id": agent.id,
+                                "entry": entry.model_dump(mode="json"),
+                            }
+                        )
+                    case CutEntry():
+                        self.broadcast(
+                            {
+                                "type": "agent_cut",
+                                "id": agent.id,
+                                "cut_from": entry.cut_from,
+                                "fold": fold.to_json() if fold else None,
+                                "replacement": [
+                                    e.model_dump(mode="json") for e in entry.replacement
+                                ],
+                                "saved": timeline.saved if timeline else 0,
+                            }
+                        )
+            case AgentEngineEvent(event=inner):
+                match inner:
+                    case Streaming(delta=delta):
+                        self.broadcast(
+                            {
+                                "type": "agent_delta",
+                                "id": agent.id,
+                                "kind": delta.kind,
+                                "text": delta.text,
+                            }
+                        )
+                    case ToolStarted(call=call):
+                        self.broadcast(
+                            {
+                                "type": "agent_tool_started",
+                                "id": agent.id,
+                                "call": call.model_dump(),
+                            }
+                        )
+                    case _:
+                        pass
+            case AgentStatus():
+                self.broadcast({"type": "agent_status", "agent": agent.info()})
+                if agent.parent is None and agent.background and agent.status in ENDED:
+                    self.on_agent_ended()
+            case AgentIngested():
+                self.agent_timelines.pop(agent.id, None)
+                self.broadcast({"type": "agent_ingested", "id": agent.id})
 
     def _on_event(self, event: EngineEvent) -> None:
         match event:
@@ -203,6 +288,7 @@ class ChatManager:
                 raise
             chat = Chat(info, session, engine, fd)
             chat.error = warning
+            chat.on_agent_ended = lambda: self.wake(chat)
             self.chats[session_id] = chat
             return chat
 
@@ -229,16 +315,29 @@ class ChatManager:
         chat = self.chats.get(info.id)
         return {**info.model_dump(), "running": bool(chat and chat.running)}
 
+    def wake(self, chat: Chat) -> None:
+        """Hand the idle main agent its sub-agents' results (a turn of its own)."""
+        if chat.running or not chat.engine.has_notes() or chat.info.id not in self.chats:
+            return  # a running turn picks them up at its next step, or when it ends
+        self._turn(chat, chat.engine.run_notes)
+
     async def send(self, chat: Chat, message: UserMessage) -> None:
         if not chat.info.title:
             text = " ".join(joined_text(message.content).split()) or "Image"
             chat.info = chat.info.model_copy(update={"title": text[:TITLE_CHARS]})
         chat.info = self.store.touch(chat.info)
+
+        async def run() -> object:
+            return await chat.engine.run(message)
+
+        self._turn(chat, run)
+
+    def _turn(self, chat: Chat, run: Callable[[], Awaitable[object]]) -> None:
         chat.error = None
 
         async def turn() -> None:
             try:
-                await chat.engine.run(message)
+                await run()
             except asyncio.CancelledError:
                 chat.error = "interrupted"
             except Exception as exc:
@@ -253,6 +352,8 @@ class ChatManager:
                         "info": chat.info.model_dump(),
                     }
                 )
+                # results that came in during the last request; on the loop's next turn
+                asyncio.get_running_loop().call_soon(self.wake, chat)
 
         chat.task = asyncio.create_task(turn())
         chat.broadcast(
@@ -405,6 +506,16 @@ def create_app(config: ServerConfig) -> Starlette:
             chat.task.cancel()
         return _json({"ok": True})
 
+    async def stop_agent(request: Request) -> Response:
+        chat = await _chat(request)
+        if isinstance(chat, Response):
+            return chat
+        agent = chat.engine.agents.agents.get(request.path_params["agent_id"])
+        if agent is None:
+            return _error("no such sub-agent", 404)
+        await chat.engine.agents.stop(agent, by="user")
+        return _json({"ok": True, "status": agent.status})
+
     async def events(request: Request) -> Response:
         chat = await _chat(request)
         if isinstance(chat, Response):
@@ -461,6 +572,7 @@ def create_app(config: ServerConfig) -> Starlette:
         Route("/api/sessions/{session_id}/messages", post_message, methods=["POST"]),
         Route("/api/sessions/{session_id}/interrupt", interrupt, methods=["POST"]),
         Route("/api/sessions/{session_id}/events", events, methods=["GET"]),
+        Route("/api/sessions/{session_id}/agents/{agent_id}/stop", stop_agent, methods=["POST"]),
         Mount("/static", StaticFiles(directory=STATIC), name="static"),
     ]
     app = Starlette(routes=routes, lifespan=lifespan)

@@ -205,6 +205,51 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
 #saved.glitch::before, #saved.glitch::after { padding: 1px 6px; }
 #saved.rewinding { animation: rewind-shake 0.45s steps(6); }
 
+/* sub-agents: the main agent on top, one column per sub-agent below */
+#main.split #transcript { flex: 1 1 50%; min-height: 0; }
+#agents {
+  flex: 1 1 50%; min-height: 0;
+  display: flex;
+  border-top: 2px solid var(--fg);
+}
+#agents[hidden] { display: none; }
+.agent-pane {
+  flex: 1 1 0; min-width: 0;
+  display: flex; flex-direction: column;
+  border-left: 1px solid var(--fg);
+  background: var(--bg-deep);
+}
+.agent-pane:first-child { border-left: none; }
+.agent-pane .head {
+  display: flex; align-items: center; gap: 6px;
+  padding: 4px 8px;
+  font: 12px var(--mono);
+  border-bottom: 1px dashed var(--muted);
+}
+.agent-pane .head .id { color: var(--cyan); }
+.agent-pane .head .task { flex: 1; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent-pane .head .state { white-space: nowrap; }
+.agent-pane .head .state.running { color: var(--cyan); animation: dither 0.8s steps(3) infinite; }
+.agent-pane .head .state.ended { color: var(--muted); }
+.agent-pane .head .state.stopped, .agent-pane .head .state.failed, .agent-pane .head .state.killed { color: var(--accent); }
+.agent-pane .stop {
+  background: none; border: 1px solid var(--accent); color: var(--accent);
+  font: 11px var(--mono); cursor: pointer; padding: 1px 5px; height: auto;
+}
+.agent-pane .stop:hover { background: var(--accent); color: var(--bg); }
+.agent-pane .body { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 8px 12px; font-size: 14px; }
+.agent-pane .body .msg { margin: 8px 0; }
+.agent-pane .body pre { font-size: 12px; }
+.agent-pane.leaving { animation: glitch-out 0.7s steps(7) forwards; pointer-events: none; }
+@keyframes glitch-out {
+  0% { opacity: 1; filter: none; transform: none; clip-path: inset(0 0 0 0); }
+  20% { filter: invert(1); transform: translateX(-6px) skewX(-6deg); }
+  40% { filter: drop-shadow(-3px 0 var(--accent)) drop-shadow(3px 0 var(--cyan)); transform: translateX(5px); clip-path: inset(10% 0 30% 0); }
+  60% { filter: invert(1) hue-rotate(180deg); transform: translateX(-3px); clip-path: inset(40% 0 20% 0); }
+  80% { opacity: 0.6; clip-path: inset(48% 0 46% 0); transform: translateX(8px) scaleY(0.4); }
+  100% { opacity: 0; clip-path: inset(50% 0 50% 0); }
+}
+
 /* popovers: the chat menu and the settings panel */
 .pop-wrap { position: relative; }
 .popover {
@@ -439,6 +484,12 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
   #transcript { padding: 8px 12px 20px; }
   #composer { padding-left: 10px; padding-right: 10px; }
   .btn.send { padding: 6px 10px; }
+  /* narrow columns: the task is the pane's first message, so the head drops it and wraps */
+  .agent-pane .head { flex-wrap: wrap; row-gap: 2px; padding: 4px 6px; }
+  .agent-pane .head .id { white-space: nowrap; }
+  .agent-pane .head .task { display: none; }
+  .agent-pane .head .state { white-space: normal; }
+  .agent-pane .body { padding: 4px 6px 10px; font-size: 13px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

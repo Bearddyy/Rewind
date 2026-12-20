@@ -25,7 +25,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, Protocol, get_args, get_origin
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -33,6 +33,9 @@ from rewind.messages import AssistantMessage, ContentPart, Message, ToolCall, te
 from rewind.provider import ToolSchema
 from rewind.session import MessageEntry, Session
 from rewind.shell import ShellResult
+
+if TYPE_CHECKING:
+    from rewind.agents import AgentPool, SubAgent
 
 
 class ToolParams(BaseModel):
@@ -126,6 +129,29 @@ class ToolContext(Protocol):
         system: str | None = None,
     ) -> str: ...
 
+    def start_agent(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        tools: Sequence[str] | None = None,
+        background: bool = False,
+    ) -> SubAgent:
+        """Start a sub-agent of the agent running this tool."""
+        ...
+
+    async def wait_agent(self, agent: SubAgent) -> str:
+        """Wait for a sub-agent and take its result (cancelling stops it)."""
+        ...
+
+    @property
+    def agents(self) -> AgentPool: ...
+
+    @property
+    def agent_id(self) -> str | None:
+        """The running agent's sub-agent id (None for the main agent)."""
+        ...
+
 
 class ToolArgumentError(ValueError):
     pass
@@ -139,6 +165,8 @@ class Tool[P: ToolParams](ABC):
     """Deferred tools are registered and callable but not listed to the model."""
     listed_on_rewind: ClassVar[bool] = True
     """List this tool's removed calls in rewind notes (off for tools that leave stand-ins)."""
+    concurrent: ClassVar[bool] = False
+    """Calls of this tool next to each other in one step run at the same time."""
 
     def __init_subclass__(cls, *, register: bool = True, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)

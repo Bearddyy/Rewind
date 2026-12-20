@@ -19,7 +19,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from rewind import episodes, prompts
+from rewind import copilot, episodes, prompts
+from rewind.agents import ENDED, NOTE_TAG, AgentPool, SubAgent, notes
 from rewind.config import ModelProfile, Thinking
 from rewind.history import REFLECTION_TAG
 from rewind.learning import MemoryStore, Mode, SkillStore
@@ -253,6 +254,27 @@ class _StepContext:
     ) -> str:
         return await self._engine.spawn_agent(prompt, model=model, tools=tools, system=system)
 
+    def start_agent(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        tools: Sequence[str] | None = None,
+        background: bool = False,
+    ) -> SubAgent:
+        return self._engine.start_agent(prompt, model=model, tools=tools, background=background)
+
+    async def wait_agent(self, agent: SubAgent) -> str:
+        return await self._engine.wait_agent(agent)
+
+    @property
+    def agents(self) -> AgentPool:
+        return self._engine.agents
+
+    @property
+    def agent_id(self) -> str | None:
+        return self._engine.agent_id
+
 
 class Engine:
     def __init__(
@@ -262,8 +284,18 @@ class Engine:
         session: Session | None = None,
         tools: ToolSet | None = None,
         provider_factory: ProviderFactory = OpenAICompatible.from_profile,
+        pool: AgentPool | None = None,
     ) -> None:
         self.config = config
+        self.agents = pool or AgentPool()
+        """Sub-agents of every engine in this chat (shared down the tree)."""
+        self._owns_pool = pool is None
+        self.agent_id: str | None = None
+        """This engine's sub-agent id; None for the main agent."""
+        self.inbox: list[str] = []
+        """Messages from the parent, delivered before the next request."""
+        self._resume = asyncio.Event()
+        self._resume.set()
         self.session = session or Session()
         if tools is None:
             from rewind.tools import registry  # importing registers the built-ins
@@ -357,20 +389,40 @@ class Engine:
         candidate = Path(path).expanduser()
         return candidate if candidate.is_absolute() else self.config.cwd / candidate
 
-    async def run(self, user: UserMessage | str) -> AssistantMessage:
-        """Run one user turn to completion and return the final reply."""
+    @property
+    def paused(self) -> bool:
+        return not self._resume.is_set()
+
+    @paused.setter
+    def paused(self, value: bool) -> None:
+        if value:
+            self._resume.clear()
+        else:
+            self._resume.set()
+
+    async def run(
+        self, user: UserMessage | str, *, from_user: bool = True, tags: tuple[str, ...] = ()
+    ) -> AssistantMessage:
+        """Run one turn to completion and return the final reply.
+
+        ``from_user=False`` for turns the engine starts (a sub-agent's task, notes
+        waking the main agent): no user request, and not counted for reviews.
+        """
         if isinstance(user, str):
             user = UserMessage.of(user)
         await self.finish_reflection(self.config.reflect_grace)
         await self._close_episode(tail=())
-        user_entry = self.session.append(user)
+        user_entry = self.session.append(user, tags=tags)
         self.end_turn_requested = False
         self._error_hinted = False
-        self._turns_unreviewed += 1
+        if from_user:
+            self._turns_unreviewed += 1
         # Only the first request answers the user; tool follow-ups, sub-agents and
         # reviews are the agent's (Copilot counts only the user's as premium requests).
-        users = self.config.depth == 0 and self.config.allowed_tools is None
+        users = from_user and self.config.depth == 0 and self.config.allowed_tools is None
         for step in range(self.config.max_steps):
+            await self._resume.wait()  # paused by the parent
+            self._take_notes()
             completion = await self._complete(
                 [SystemMessage(content=self.system_prompt), *self.session.messages()],
                 cap=self.config.step_thinking_cap,
@@ -380,6 +432,8 @@ class Engine:
             )
             entry = self.session.append(completion.message, usage=completion.usage)
             if not completion.message.tool_calls:
+                if await self._await_children():
+                    continue  # a sub-agent waits for its own sub-agents, then carries on
                 await self._close_episode(tail=(entry,))
                 self._start_review()  # sees the turn as it happened, before any rewind
                 self._start_reflection(user_entry.id, entry.id)
@@ -402,11 +456,29 @@ class Engine:
         tools: Sequence[str] | None = None,
         system: str | None = None,
     ) -> str:
+        """Run a sub-agent to the end and return its result (blocking)."""
+        agent = self.start_agent(prompt, model=model, tools=tools, system=system)
+        return await self.wait_agent(agent)
+
+    def start_agent(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        tools: Sequence[str] | None = None,
+        system: str | None = None,
+        background: bool = False,
+    ) -> SubAgent:
         if self.config.depth >= self.config.max_depth:
             raise RuntimeError(f"sub-agents may only nest {self.config.max_depth} deep")
         profile = self.config.profiles.get(model or "", None)
         if profile is None:
-            profile = replace(self.config.model, model=model) if model else self.config.model
+            if model and model.startswith(copilot.PREFIX):
+                profile = copilot.resolve(self.config.model, self.config.home, model)
+            elif model:
+                profile = replace(self.config.model, model=model)
+            else:
+                profile = self.config.model
         session = None
         if self.session.path is not None:
             session = Session(self.data_dir / "agents" / f"{new_id()}.jsonl")
@@ -416,12 +488,56 @@ class Engine:
             session=session,
             tools=ToolSet.from_registry(names),
             provider_factory=self._provider_factory,
+            pool=self.agents,
         )
+        return self.agents.start(self, child, prompt, background=background)
+
+    async def wait_agent(self, agent: SubAgent) -> str:
+        """Wait for ``agent`` and hand over its result; stopping the wait stops it (the user)."""
         try:
-            reply = await child.run(prompt)
-        finally:
-            await child.aclose()
-        return reply.content
+            await self.agents.wait([agent])
+        except asyncio.CancelledError:
+            await self.agents.stop(agent, by="user")
+            self.agents.ingest(agent)
+            raise
+        self.agents.ingest(agent)
+        return agent.result
+
+    def _take_notes(self) -> None:
+        """Put the parent's messages and ended sub-agents' results into the context."""
+        messages, self.inbox = self.inbox, []
+        ended = self.agents.take_ended(self.agent_id)
+        if messages or ended:
+            self.session.append(UserMessage.of(notes(messages, ended)), tags=(NOTE_TAG,))
+
+    async def _await_children(self) -> bool:
+        """For a sub-agent about to finish: wait for a background sub-agent of its own.
+
+        True when there is a result to read (the loop goes on); the main agent
+        never waits here: its turn ends and the results wake it later.
+        """
+        if self.agent_id is None:
+            return False
+        pending = self.agents.pending(self.agent_id)
+        if not pending:
+            return bool(self.inbox)
+        await self.agents.wait([a for a in pending if a.status not in ENDED], any_one=True)
+        return True
+
+    def has_notes(self) -> bool:
+        """Results (or messages) waiting for this agent's next step."""
+        return bool(self.inbox) or any(
+            a.status in ENDED for a in self.agents.pending(self.agent_id)
+        )
+
+    async def run_notes(self) -> AssistantMessage | None:
+        """Wake the main agent with sub-agent results that arrived while it was idle."""
+        messages, self.inbox = self.inbox, []
+        ended = self.agents.take_ended(self.agent_id)
+        if not (messages or ended):
+            return None
+        note = UserMessage.of(notes(messages, ended))
+        return await self.run(note, from_user=False, tags=(NOTE_TAG,))
 
     # -- end-of-turn reflection ---------------------------------------------------
 
@@ -739,6 +855,8 @@ class Engine:
             listener(Streaming(delta))
 
     async def aclose(self) -> None:
+        if self._owns_pool:
+            await self.agents.aclose()
         await self.cancel_reflection()
         review, self._review = self._review, None
         if review is not None and not review.done():
@@ -779,24 +897,30 @@ class Engine:
         logged: set[str] = set()
         work_before = self._work_since_rewind(before=entry.id)
         try:
-            for index, item in enumerate(prepared):
-                for listener in self._listeners:
-                    listener(ToolStarted(item.call))
-                result = await self._execute(item, _StepContext(self, entry, item.call, actions))
-                tool_message = ToolMessage(
-                    tool_call_id=item.call.id,
-                    name=item.call.name,
-                    content=self._with_hints(
-                        item, result, last=index == len(prepared) - 1, work_before=work_before
-                    ),
-                    is_error=result.is_error,
+            done: list[tuple[int, _Prepared, ToolResult]] = []
+            start = 0
+            while start < len(prepared):
+                # neighbouring calls of a concurrent tool (sub-agents) run at once
+                end = start + 1
+                while (
+                    _concurrent(prepared[start])
+                    and end < len(prepared)
+                    and _concurrent(prepared[end])
+                ):
+                    end += 1
+                group = prepared[start:end]
+                for item in group:
+                    for listener in self._listeners:
+                        listener(ToolStarted(item.call))
+                results = await asyncio.gather(
+                    *(self._execute(i, _StepContext(self, entry, i.call, actions)) for i in group)
                 )
-                self.session.append(tool_message, tags=(INVALID_TAG,) if item.error else ())
-                logged.add(item.call.id)
-                for listener in self._listeners:
-                    listener(ToolFinished(item.call, tool_message))
-                if item.call.name in LEARNING_WRITES and not item.error and not result.is_error:
-                    self._emit(Learned(item.call.name, _learned_line(item.call)))
+                done = [
+                    (start + n, item, result)
+                    for n, (item, result) in enumerate(zip(group, results, strict=True))
+                ]
+                start = end
+                self._log_results(done, prepared, logged, work_before)
         except asyncio.CancelledError:
             for item in prepared:
                 if item.call.id not in logged:
@@ -817,6 +941,29 @@ class Engine:
                 self._episode = None
         elif self.config.collapse_failed_calls and any(item.error is None for item in prepared):
             self._drop_failed_attempts(entry)
+
+    def _log_results(
+        self,
+        done: Sequence[tuple[int, _Prepared, ToolResult]],
+        prepared: Sequence[_Prepared],
+        logged: set[str],
+        work_before: int,
+    ) -> None:
+        for index, item, result in done:
+            tool_message = ToolMessage(
+                tool_call_id=item.call.id,
+                name=item.call.name,
+                content=self._with_hints(
+                    item, result, last=index == len(prepared) - 1, work_before=work_before
+                ),
+                is_error=result.is_error,
+            )
+            self.session.append(tool_message, tags=(INVALID_TAG,) if item.error else ())
+            logged.add(item.call.id)
+            for listener in self._listeners:
+                listener(ToolFinished(item.call, tool_message))
+            if item.call.name in LEARNING_WRITES and not item.error and not result.is_error:
+                self._emit(Learned(item.call.name, _learned_line(item.call)))
 
     async def _execute(self, item: _Prepared, ctx: _StepContext) -> ToolResult:
         if item.error is not None or item.tool is None or item.args is None:
@@ -961,6 +1108,10 @@ class Engine:
         if replacement is None:
             return
         self.session.cut(episode.start_id, [*replacement, *tail], reason="edit-episode")
+
+
+def _concurrent(item: _Prepared) -> bool:
+    return item.tool is not None and item.error is None and item.tool.concurrent
 
 
 def _human(tokens: int) -> str:

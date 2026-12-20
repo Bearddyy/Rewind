@@ -10,10 +10,12 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
 from rewind import copilot, theme
+from rewind.agents import ENDED, AgentEngineEvent, AgentStarted, AgentStatus, PoolEvent
 from rewind.config import THINKING_LEVELS, ModelProfile, Settings, Thinking
 from rewind.engine import (
     REFLECTION_TAG,
@@ -275,6 +277,32 @@ async def finish_review(engine: Engine) -> None:
             await asyncio.wait_for(engine.settle(), 120)
 
 
+def agent_printer(prompt: Prompt) -> Callable[[PoolEvent], None]:
+    """Sub-agents in the CLI: one line when they start, call tools and end."""
+
+    def show(event: PoolEvent) -> None:
+        agent = event.agent
+        tag = theme.paint(f"  {agent.id} │ ", theme.CYAN)
+        match event:
+            case AgentStarted():
+                task = " ".join(agent.task.split())[:100]
+                where = f" ← {agent.parent}" if agent.parent else ""
+                prompt.above(tag + theme.paint(f"started{where}: {task}", theme.MUTED))
+            case AgentEngineEvent(event=ToolStarted(call=call)):
+                prompt.above(tag + theme.paint(f"{call.name} ", theme.ACCENT) + short_args(call))
+            case AgentStatus() if agent.status in ENDED:
+                later = (
+                    " (its result goes to the agent with your next message)"
+                    if agent.parent is None and agent.background
+                    else ""
+                )
+                prompt.above(tag + theme.paint(f"{agent.status}{later}", theme.MUTED))
+            case _:
+                pass
+
+    return show
+
+
 def bind_keys() -> None:
     """Ctrl+O expands the last rewind (Ctrl+H is Backspace in many terminals)."""
     try:
@@ -437,6 +465,7 @@ async def _session_main(
     printer = Printer(session, prompt)
     session.subscribe(printer.on_entry)
     engine.subscribe(printer.on_event)
+    engine.agents.subscribe(agent_printer(prompt))
     try:
         if args.prompt:
             await engine.run(titled(parse_user_input(" ".join(args.prompt), cwd)))
@@ -456,6 +485,7 @@ async def _session_main(
             theme.paint(
                 "@file.png attaches an image · /rewound [n] or Ctrl+O shows what a rewind removed"
                 " · /model [id], /think [level], /check [on|off], /memory, /skills [learn|use|off]"
+                " · /agents, /stop <id>"
                 " · /exit or Ctrl+D quits"
                 " · Ctrl+C interrupts a turn",
                 theme.MUTED,
@@ -527,6 +557,21 @@ async def _session_main(
                     engine.set_model(thinking=level)
                 levels = ", ".join(THINKING_LEVELS)
                 out(theme.paint(f"thinking {info.thinking} ({levels})", theme.MUTED))
+                continue
+            if command == "/agents":
+                agents = list(engine.agents.agents.values())
+                for a in agents:
+                    handed = " · result handed over" if a.ingested else ""
+                    out(f"{a.id} [{a.status}{handed}] {' '.join(a.task.split())[:90]}")
+                if not agents:
+                    out(theme.paint("no sub-agents yet", theme.MUTED))
+                continue
+            if command == "/stop":
+                agent = engine.agents.agents.get(rest.strip())
+                if agent is None:
+                    out(theme.paint("usage: /stop <sub-agent id> (see /agents)", theme.MUTED))
+                else:
+                    await engine.agents.stop(agent, by="user")
                 continue
             if command == "/check":
                 if rest.strip() in ("on", "off"):

@@ -19,7 +19,9 @@ _TOOLS = """\
 - bash runs shell commands. read, edit and write work on files; edit replaces exact text \
 that must match the file once, so read a file before editing it if you are not sure of its \
 exact contents. python is a persistent interpreter for calculations, data and scripts. \
-agent hands a self-contained task to a sub-agent with a fresh context.
+agent hands a self-contained task to a sub-agent with a fresh context; with wait=false it \
+runs in the background and its result comes to you when it ends. agents lists, waits for, \
+messages, interrupts, pauses or kills your sub-agents.
 """
 
 _AUTO_CLEAN = """\

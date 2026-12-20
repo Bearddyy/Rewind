@@ -19,6 +19,7 @@ const state = {
   live: null, // reply being streamed: {content, reasoning, tools: []}
   reflecting: false, // the engine is asking whether to rewind the last turn
   reviewing: false, // a background memory/skills review is running
+  agents: new Map(), // live sub-agents: id -> {info, items, saved, live, leaving}
   models: [], // what the endpoint offers: {id, name, loaded, vision}
   modelsError: null,
   defaultModel: "",
@@ -420,6 +421,155 @@ function walk(items, visit) {
   }
 }
 
+// ------------------------------------------------------------------ sub-agents
+
+const AGENT_STATE = {
+  running: "▓▒░ running",
+  paused: "║ paused",
+  interrupted: "◌ waiting for a message",
+  done: "✓ done",
+  killed: "╳ killed",
+  stopped: "╳ stopped by you",
+  failed: "! failed",
+};
+const ENDED = new Set(["done", "killed", "stopped", "failed"]);
+
+function agentResults(items) {
+  const results = new Map();
+  walk(items, (entry) => {
+    if (entry.message.role === "tool") results.set(entry.message.tool_call_id, entry);
+  });
+  return results;
+}
+
+function renderAgents() {
+  const box = $("#agents");
+  const agents = [...state.agents.values()];
+  document.getElementById("main").classList.toggle("split", agents.length > 0);
+  box.hidden = agents.length === 0;
+  const keep = new Set(agents.map((a) => a.info.id));
+  for (const pane of [...box.children]) if (!keep.has(pane.dataset.id)) pane.remove();
+  for (const agent of agents) {
+    let pane = box.querySelector(`.agent-pane[data-id="${agent.info.id}"]`);
+    if (!pane) {
+      pane = el("div", { class: "agent-pane", "data-id": agent.info.id });
+      pane.append(el("div", { class: "head" }), el("div", { class: "body" }));
+      box.append(pane);
+    }
+    renderAgentHead(pane, agent);
+    renderAgentBody(pane, agent);
+  }
+}
+
+function renderAgentHead(pane, agent) {
+  const { id, parent, task, status, model } = agent.info;
+  const ended = ENDED.has(status);
+  const stateText = ended && status === "done" ? "✓ done · result waiting" : AGENT_STATE[status] || status;
+  pane.classList.toggle("leaving", agent.leaving);
+  const parts = [
+    el("span", { class: "id", text: parent ? `${id} ← ${parent}` : id }),
+    el("span", { class: "task", title: `${task}\n(${model})`, text: task }),
+    el("span", { class: `state ${status}${ended ? " ended" : ""}`, text: stateText }),
+  ];
+  if (!ended)
+    parts.push(
+      el("button", {
+        class: "stop",
+        type: "button",
+        title: `Stop ${id}; the agent that started it is told you stopped it`,
+        text: "■ stop",
+        onclick: () => stopAgent(id),
+      }),
+    );
+  pane.querySelector(".head").replaceChildren(...parts);
+}
+
+function renderAgentBody(pane, agent) {
+  const body = pane.querySelector(".body");
+  const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
+  const nodes = renderItems(agent.items, agentResults(agent.items), false);
+  if (agent.live) nodes.push(liveNode(agent.live, `live-${agent.info.id}`));
+  body.replaceChildren(...nodes);
+  if (atBottom) body.scrollTop = body.scrollHeight;
+}
+
+const paneFrames = new Map();
+function schedulePane(id) {
+  if (paneFrames.has(id)) return;
+  paneFrames.set(
+    id,
+    requestAnimationFrame(() => {
+      paneFrames.delete(id);
+      const agent = state.agents.get(id);
+      const pane = $(`.agent-pane[data-id="${id}"]`);
+      if (agent && pane) renderAgentBody(pane, agent);
+    }),
+  );
+}
+
+function agentFrom(data) {
+  return { info: data, items: data.items || [], saved: data.saved || 0, live: null, leaving: false };
+}
+
+function handleAgent(event) {
+  const agent = state.agents.get(event.id ?? event.agent?.id);
+  switch (event.type) {
+    case "agent_started":
+      state.agents.set(event.agent.id, agentFrom(event.agent));
+      renderAgents();
+      return;
+    case "agent_status":
+      if (!agent) return;
+      agent.info = { ...agent.info, ...event.agent };
+      if (ENDED.has(agent.info.status)) agent.live = null;
+      renderAgentHead($(`.agent-pane[data-id="${agent.info.id}"]`), agent);
+      return;
+    case "agent_delta": {
+      if (!agent) return;
+      const live = (agent.live ??= { content: "", reasoning: "", tools: [] });
+      if (event.kind === "text") live.content += event.text;
+      else if (event.kind === "reasoning") live.reasoning += event.text;
+      else if (event.kind === "tool_call") live.tools.push(event.text);
+      schedulePane(event.id);
+      return;
+    }
+    case "agent_entry":
+      if (!agent) return;
+      if (event.entry.message.role === "assistant") agent.live = null;
+      agent.items.push(event.entry);
+      schedulePane(event.id);
+      return;
+    case "agent_cut": {
+      if (!agent) return;
+      const index = agent.items.findIndex((i) => i.type !== "fold" && i.id === event.cut_from);
+      if (index >= 0) agent.items = agent.items.slice(0, index).concat(event.fold ? [event.fold] : [], event.replacement);
+      agent.saved = event.saved;
+      schedulePane(event.id);
+      return;
+    }
+    case "agent_tool_started":
+      return;
+    case "agent_ingested":
+      if (!agent) return;
+      agent.leaving = true; // its result is with its parent now: glitch out
+      renderAgentHead($(`.agent-pane[data-id="${agent.info.id}"]`), agent);
+      setTimeout(() => {
+        state.agents.delete(event.id);
+        renderAgents();
+      }, 750);
+      return;
+  }
+}
+
+async function stopAgent(id) {
+  if (!state.current) return;
+  try {
+    await api("POST", `/api/sessions/${state.current}/agents/${encodeURIComponent(id)}/stop`);
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
 function renderTranscript() {
   const box = $("#transcript");
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
@@ -451,6 +601,11 @@ function renderEntry(entry, results, top) {
   const m = entry.message;
   const reflection = entry.tags.includes("reflection");
   if (reflection && top) return null; // the question being asked right now; the spinner covers it
+  if (m.role === "user" && entry.tags.includes("agent-note")) {
+    const text = textOf(m.content);
+    const who = text.startsWith("[From the agent that started you]") ? "// from its parent" : "// Rewind. engine · sub-agents";
+    return el("div", { class: "msg engine" }, el("div", { class: "who", text: who }), text);
+  }
   if (m.role === "user") {
     if (reflection) {
       return el("div", { class: "msg engine" }, el("div", { class: "who", text: "// Rewind. engine" }), textOf(m.content));
@@ -507,9 +662,8 @@ function renderFold(fold, results) {
 // The reply being streamed is drawn in its own node, redrawn at most once a frame.
 let liveFrame = 0;
 
-function liveNode() {
-  const live = state.live;
-  const node = el("div", { class: "msg assistant live", id: "live" });
+function liveNode(live = state.live, id = "live") {
+  const node = el("div", { class: "msg assistant live", id });
   if (live.reasoning) {
     const tail = live.reasoning.length > 600 ? `…${live.reasoning.slice(-600)}` : live.reasoning;
     node.append(el("details", { class: "thinking", open: "" }, el("summary"), markdownNode(tail)));
@@ -639,6 +793,8 @@ function openSession(id) {
   state.openFolds = new Set();
   state.reflecting = false;
   state.reviewing = false;
+  state.agents = new Map();
+  renderAgents();
   state.info = state.sessions.find((s) => s.id === id) || null;
   state.running = false;
   state.error = null;
@@ -662,6 +818,7 @@ function openSession(id) {
 }
 
 function handle(event) {
+  if (event.type.startsWith("agent_")) return handleAgent(event);
   switch (event.type) {
     case "delta": {
       const live = (state.live ??= { content: "", reasoning: "", tools: [] });
@@ -677,6 +834,8 @@ function handle(event) {
       state.saved = event.saved;
       state.reflecting = event.reflecting;
       state.reviewing = event.reviewing;
+      state.agents = new Map((event.agents || []).map((a) => [a.id, agentFrom(a)]));
+      renderAgents();
       state.info = event.info;
       state.running = event.running;
       state.error = event.error;
