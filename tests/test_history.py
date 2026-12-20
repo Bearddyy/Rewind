@@ -36,7 +36,7 @@ def test_end_of_turn_rewind_folds_the_turn_and_the_engine_exchange(tmp_path: Pat
         [
             says(call("bash", command="seq 48")),
             says(text="There are 48."),
-            says(call("rewind", to="drop_work", summary="The answer is 48.")),
+            says(call("rewind", to="drop_work", summary="The answer is 48.", keep_reply=False)),
         ],
         reflect=True,
     )

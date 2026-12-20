@@ -409,17 +409,28 @@ class Engine:
             return False
         assert isinstance(args, rewind_tool.RewindParams)
         to, summary = (args.to or "").strip(), (args.summary or "").strip()
-        if not summary or to in ("", "list_all", "trim_last"):
+        if not summary or to in ("", "list_all", "trim_last") or args.keep_reply is None:
             return False
         view = self.session.view
-        turn_end = self.session.index(reply_id) + 1  # the question sits here
+        reply_index = self.session.index(reply_id)
+        turn_end = reply_index + 1  # the question sits here
         cut = rewind_tool.resolve_target(to, view, turn_end)
         if isinstance(cut, str) or cut >= turn_end:
             return False
-        removed = list(view[cut:turn_end])
-        replacement = await rewind_tool.rewound_step(
-            self.tools, removed, answer, call, summary, to=to, stop=True, log=self.session.entries
-        )
+        log = self.session.entries
+        if args.keep_reply:
+            if cut >= reply_index:  # only the reply would go, and it is to be kept
+                return False
+            removed = list(view[cut:reply_index])
+            replacement = await rewind_tool.rewound_step(
+                self.tools, removed, answer, call, summary, to=to, stop=False, log=log
+            )
+            replacement.append(view[reply_index])
+        else:
+            removed = list(view[cut:turn_end])
+            replacement = await rewind_tool.rewound_step(
+                self.tools, removed, answer, call, summary, to=to, stop=True, log=log
+            )
         self.session.cut(removed[0].id, replacement, reason="rewind:reflect")
         return True
 

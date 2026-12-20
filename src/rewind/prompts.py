@@ -56,9 +56,10 @@ PLAIN = "\n".join([_HEADER, _TOOLS, _FOOTER])
 
 REFLECT = """\
 [Rewind. engine, not the user] Turn over, reply sent. Rewind it before the next message? \
-The usual rules: everything after the point goes, and the terse summary becomes your reply. \
-Keep what the user may want again.
-To rewind: call rewind with a point below, or drop_work. To keep it: answer "no".
+Everything after the point goes. keep_reply is required: true keeps your reply as sent, \
+after the summary; false and the summary replaces it, so it must hold what the user needs.
+To rewind: call rewind with a point below (or drop_work), keep_reply and a terse summary. \
+To keep it all: answer "no".
 
 {points}
 """

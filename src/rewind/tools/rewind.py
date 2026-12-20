@@ -51,6 +51,14 @@ class RewindParams(ToolParams):
             "'auto' stops if you went back past the user's latest message."
         ),
     )
+    keep_reply: bool | None = Field(
+        default=None,
+        description=(
+            "End-of-turn check only, and required there. true: your last reply stays as sent, "
+            "after the summary. false: the summary replaces it, so whatever the user needs from "
+            "it must be in the summary."
+        ),
+    )
     summary: str | None = Field(
         default=None,
         description=(

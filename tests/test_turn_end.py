@@ -142,7 +142,7 @@ def test_reflection_replaces_the_whole_turn_with_the_summary(tmp_path: Path) -> 
                 content="", reasoning="let me count", tool_calls=(call("bash", command="seq 48"),)
             ),
             AssistantMessage(content="There are 48 lines.", reasoning="it printed 48"),
-            says(call("rewind", to="drop_work", summary="The answer is 48.")),
+            says(call("rewind", to="drop_work", summary="The answer is 48.", keep_reply=False)),
         ],
     )
     turn_then_settle(engine)
@@ -160,7 +160,7 @@ def test_reflection_on_a_turn_without_tools(tmp_path: Path) -> None:
         tmp_path,
         [
             AssistantMessage(content="48", reasoning="long working " * 40),
-            says(call("rewind", to="drop_work", summary="The answer is 48.")),
+            says(call("rewind", to="drop_work", summary="The answer is 48.", keep_reply=False)),
         ],
     )
     turn_then_settle(engine, "what is 6 * 8?")
@@ -179,7 +179,11 @@ def test_reflection_declined_leaves_the_context_exactly_as_it_was(tmp_path: Path
 
 def test_reflection_may_rewind_into_earlier_turns(tmp_path: Path) -> None:
     def rewind_to_first_answer() -> AssistantMessage:
-        return says(call("rewind", to=first_reply_id(engine), summary="Second part: done."))
+        return says(
+            call(
+                "rewind", to=first_reply_id(engine), summary="Second part: done.", keep_reply=False
+            )
+        )
 
     engine, _ = reflecting(
         tmp_path,
@@ -246,7 +250,7 @@ def test_new_message_waits_briefly_for_reflection(tmp_path: Path) -> None:
         [
             says(call("bash", command="true")),
             says(text="first done"),
-            says(call("rewind", to="drop_work", summary="First: done.")),
+            says(call("rewind", to="drop_work", summary="First: done.", keep_reply=False)),
             says(text="second done"),
         ],
         delay=0.05,
@@ -277,3 +281,32 @@ def test_new_message_cancels_a_slow_reflection_and_cleans_up(tmp_path: Path) -> 
     run(go())
     assert shape(engine.session.messages()) == ["U", "A:bash", "T:bash", "A", "U", "A"]
     assert all("reflection" not in e.tags for e in engine.session.view)
+
+
+def test_reflection_can_keep_the_reply_after_the_summary(tmp_path: Path) -> None:
+    engine, _ = reflecting(
+        tmp_path,
+        [
+            says(call("bash", command="seq 48")),
+            says(text="There are 48 lines."),
+            says(call("rewind", to="drop_work", summary="Counted with seq.", keep_reply=True)),
+        ],
+    )
+    turn_then_settle(engine)
+    messages = engine.session.messages()
+    assert shape(messages) == ["U", "A:rewind", "T:rewind", "A"]
+    assert last_reply(engine).content == "There are 48 lines."
+    assert "Summary: Counted with seq." in tool_text(messages[2])
+
+
+def test_reflection_without_keep_reply_is_declined(tmp_path: Path) -> None:
+    engine, _ = reflecting(
+        tmp_path,
+        [
+            says(call("bash", command="true")),
+            says(text="Done."),
+            says(call("rewind", to="drop_work", summary="Did it.")),
+        ],
+    )
+    before = turn_then_settle(engine)
+    assert [e.id for e in engine.session.view] == before
