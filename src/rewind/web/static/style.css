@@ -239,11 +239,11 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
 .glitch-btn { font-size: 24px; }
 
 /* the settings chip under the input, and its panel */
-#composer .bar { max-width: 900px; margin: 0 auto 6px; display: flex; min-width: 0; }
+#composer .bar { max-width: 900px; margin: 0 auto 12px; display: flex; min-width: 0; } /* = the composer's bottom padding */
 .chip {
   font: 12px var(--mono); color: var(--muted);
   background: none; border: 1px dashed var(--muted); cursor: pointer;
-  padding: 2px 8px; flex: 1; min-width: 0; text-align: left;
+  padding: 5px 10px; flex: 1; min-width: 0; text-align: left;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .chip:hover, .chip[aria-expanded="true"] { color: var(--cyan); border-color: var(--cyan); border-style: solid; }
