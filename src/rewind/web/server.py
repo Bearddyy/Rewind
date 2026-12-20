@@ -12,7 +12,7 @@ import contextlib
 import json
 import os
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,7 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from rewind.config import ModelProfile, Settings
+from rewind.config import ModelProfile, Settings, Thinking
 from rewind.engine import (
     Engine,
     EngineConfig,
@@ -40,7 +40,7 @@ from rewind.history import Timeline
 from rewind.learning import Mode
 from rewind.messages import ImagePart, UserMessage, joined_text
 from rewind.plugins import load_plugins
-from rewind.provider import OpenAICompatible
+from rewind.provider import OpenAICompatible, list_models
 from rewind.session import CutEntry, Entry, MessageEntry, Session
 from rewind.store import SessionInfo, SessionLocked, SessionStore
 
@@ -63,12 +63,17 @@ class CreateIn(BaseModel):
     title: str = ""
     memory: Mode = "learn"
     skills: Mode = "learn"
+    model: str | None = None
+    thinking: Thinking = "auto"
 
 
 class PatchIn(BaseModel):
     title: str | None = None
     memory: Mode | None = None
     skills: Mode | None = None
+    model: str | None = None
+    """A model id; "" goes back to the default."""
+    thinking: Thinking | None = None
 
 
 def _json(data: Any, status: int = 200) -> JSONResponse:
@@ -173,7 +178,10 @@ class ChatManager:
                 session = self.store.open(info)
                 engine = Engine(
                     EngineConfig(
-                        model=self.config.model,
+                        model=replace(
+                            self.config.model, model=info.model or self.config.model.model
+                        ),
+                        thinking=info.thinking,
                         cwd=Path(info.cwd),
                         home=self.config.settings.data_dir,
                         profiles=self.config.settings.profiles,
@@ -265,6 +273,13 @@ def create_app(config: ServerConfig) -> Starlette:
             }
         )
 
+    async def get_models(_: Request) -> Response:
+        try:
+            models = await list_models(config.model.base_url, config.model.api_key)
+        except Exception as exc:
+            return _json({"models": [], "error": f"{type(exc).__name__}: {exc}"})
+        return _json({"models": [asdict(m) for m in models], "default": config.model.model})
+
     async def create_session(request: Request) -> Response:
         try:
             body = CreateIn.model_validate(await _body(request))
@@ -274,7 +289,12 @@ def create_app(config: ServerConfig) -> Starlette:
         if not cwd.is_dir():
             return _error(f"{cwd} is not a directory", 400)
         info = manager.store.create(
-            cwd.resolve(), title=body.title, memory=body.memory, skills=body.skills
+            cwd.resolve(),
+            title=body.title,
+            memory=body.memory,
+            skills=body.skills,
+            model=body.model or None,
+            thinking=body.thinking,
         )
         return _json(manager.summary(info), 201)
 
@@ -298,12 +318,21 @@ def create_app(config: ServerConfig) -> Starlette:
             update["memory"] = body.memory
         if body.skills is not None:
             update["skills"] = body.skills
+        if body.model is not None:
+            update["model"] = body.model or None
+        if body.thinking is not None:
+            update["thinking"] = body.thinking
         info = info.model_copy(update=update)
         manager.store.save(info)
         if chat is not None:
             chat.info = info
             if body.memory is not None or body.skills is not None:
                 chat.engine.set_modes(memory=body.memory, skills=body.skills)
+            if body.model is not None or body.thinking is not None:
+                chat.engine.set_model(
+                    model=(body.model or config.model.model) if body.model is not None else None,
+                    thinking=body.thinking,
+                )
             chat.broadcast({"type": "info", "info": info.model_dump()})
         return _json(manager.summary(info))
 
@@ -399,6 +428,7 @@ def create_app(config: ServerConfig) -> Starlette:
         Route("/", index),
         Route("/sw.js", service_worker),
         Route("/manifest.webmanifest", manifest),
+        Route("/api/models", get_models, methods=["GET"]),
         Route("/api/sessions", list_sessions, methods=["GET"]),
         Route("/api/sessions", create_session, methods=["POST"]),
         Route("/api/sessions/{session_id}", patch_session, methods=["PATCH"]),

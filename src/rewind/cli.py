@@ -14,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from rewind import theme
-from rewind.config import ModelProfile, Settings
+from rewind.config import THINKING_LEVELS, ModelProfile, Settings, Thinking
 from rewind.engine import (
     REFLECTION_TAG,
     Engine,
@@ -39,6 +39,7 @@ from rewind.messages import (
     joined_text,
 )
 from rewind.plugins import load_plugins
+from rewind.provider import list_models
 from rewind.session import CutEntry, Entry, MessageEntry, Session
 from rewind.store import SessionInfo, SessionLocked, SessionStore
 from rewind.tools.rewind import SUMMARY_TAG
@@ -253,6 +254,13 @@ class Printer:
                     out(theme.paint("    " + line[:160], colour))
 
 
+def parse_thinking(text: str) -> Thinking | None:
+    for level in THINKING_LEVELS:
+        if text == level:
+            return level
+    return None
+
+
 def parse_mode(text: str) -> Mode | None:
     for mode in MODES:
         if text == mode:
@@ -308,6 +316,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="continue a session: an id, an id prefix, or nothing for the latest",
     )
     parser.add_argument("--sessions", action="store_true", help="list sessions and exit")
+    parser.add_argument(
+        "--thinking",
+        choices=THINKING_LEVELS,
+        help="reasoning_effort to send (auto: none, the server's default)",
+    )
     for name in ("memory", "skills"):
         parser.add_argument(
             f"--{name}",
@@ -357,13 +370,22 @@ async def amain(args: argparse.Namespace) -> int:
             out(theme.paint(f"[error] {exc.args[0]}", theme.ACCENT_INK))
             return 1
         cwd: Path = (args.cwd or Path(info.cwd)).resolve()
-        modes = {k: getattr(args, k) for k in ("memory", "skills") if getattr(args, k)}
-        if modes:
-            info = info.model_copy(update=modes)
+        keys = ("memory", "skills", "model", "thinking")
+        changes = {k: getattr(args, k) for k in keys if getattr(args, k)}
+        if changes:
+            info = info.model_copy(update=changes)
             store.save(info)
     else:
         cwd = (args.cwd or Path.cwd()).resolve()
-        info = store.create(cwd, memory=args.memory or "learn", skills=args.skills or "learn")
+        info = store.create(
+            cwd,
+            memory=args.memory or "learn",
+            skills=args.skills or "learn",
+            model=args.model,
+            thinking=args.thinking or "auto",
+        )
+    if info.model:
+        main = replace(main, model=info.model)
     try:
         lock = store.hold(info.id)
     except SessionLocked as exc:
@@ -402,6 +424,7 @@ async def _session_main(
             profiles=settings.profiles,
             memory=info.memory,
             skills=info.skills,
+            thinking=info.thinking,
         ),
         session=session,
     )
@@ -415,7 +438,11 @@ async def _session_main(
             await finish_review(engine)
             return 0
         out(theme.banner())
-        out(theme.paint(f"model {main.model} @ {main.base_url}", theme.MUTED))
+        out(
+            theme.paint(
+                f"model {main.model} @ {main.base_url}   thinking {info.thinking}", theme.MUTED
+            )
+        )
         out(theme.paint(f"cwd {cwd}   session {info.id}", theme.MUTED))
         out(theme.paint(f"memory {info.memory}   skills {info.skills}", theme.MUTED))
         if session.view:
@@ -423,7 +450,8 @@ async def _session_main(
         out(
             theme.paint(
                 "@file.png attaches an image · /rewound [n] or Ctrl+O shows what a rewind removed"
-                " · /memory, /skills [learn|use|off] · /exit or Ctrl+D quits"
+                " · /model [id], /think [level], /memory, /skills [learn|use|off]"
+                " · /exit or Ctrl+D quits"
                 " · Ctrl+C interrupts a turn",
                 theme.MUTED,
             )
@@ -455,6 +483,41 @@ async def _session_main(
             command, _, rest = line.strip().partition(" ")
             if command == "/rewound":
                 printer.expand(int(rest) if rest.strip().isdigit() else 1)
+                continue
+            if command == "/model":
+                wanted = rest.strip()
+                try:
+                    models = await list_models(main.base_url, main.api_key)
+                except Exception as exc:
+                    out(theme.paint(f"[error] listing models: {exc}", theme.ACCENT_INK))
+                    models = []
+                if wanted:
+                    matches = [m for m in models if m.id == wanted] or [
+                        m for m in models if wanted in m.id
+                    ]
+                    if len(matches) == 1 or not models:
+                        chosen = matches[0].id if matches else wanted
+                        info = info.model_copy(update={"model": chosen})
+                        store.save(info)
+                        engine.set_model(model=chosen)
+                        out(theme.paint(f"model {chosen}", theme.CYAN))
+                        continue
+                    out(theme.paint(f"{wanted!r} matches {len(matches)} models", theme.ACCENT))
+                for m in models:
+                    mark = "▓" if m.id == engine.config.model.model else " "
+                    loaded = theme.paint(" ● loaded", theme.CYAN) if m.loaded else ""
+                    out(f"{mark} {m.id}{loaded}")
+                    if m.name:
+                        out(theme.paint(f"    {m.name}", theme.MUTED))
+                continue
+            if command == "/think":
+                level = parse_thinking(rest.strip())
+                if level is not None:
+                    info = info.model_copy(update={"thinking": level})
+                    store.save(info)
+                    engine.set_model(thinking=level)
+                levels = ", ".join(THINKING_LEVELS)
+                out(theme.paint(f"thinking {info.thinking} ({levels})", theme.MUTED))
                 continue
             if command in ("/memory", "/skills"):
                 key, wanted = command[1:], rest.strip()

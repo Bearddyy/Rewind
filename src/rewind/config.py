@@ -6,10 +6,23 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 DEFAULT_BASE_URL = "http://localhost:8080/v1"
 DEFAULT_MODEL = "general-nemochonk-nano"
+
+type Thinking = Literal["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"]
+"""Sent as ``reasoning_effort``; auto sends nothing (the server's default)."""
+THINKING_LEVELS: tuple[Thinking, ...] = (
+    "auto",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
 
 
 @dataclass(frozen=True)

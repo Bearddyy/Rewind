@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from rewind import episodes, prompts
-from rewind.config import ModelProfile
+from rewind.config import ModelProfile, Thinking
 from rewind.history import REFLECTION_TAG
 from rewind.learning import MemoryStore, Mode, SkillStore
 from rewind.messages import (
@@ -175,6 +175,8 @@ class EngineConfig:
     """Only these tools may run (others stay in the schema). The review uses this."""
     step_thinking_cap: int = 0
     """Thinking cap for every request in :meth:`Engine.run` (the review uses this). 0: off."""
+    thinking: Thinking = "auto"
+    """Sent as ``reasoning_effort`` (auto: not sent)."""
     params: Mapping[str, Any] = field(default_factory=dict[str, Any])
 
 
@@ -316,6 +318,11 @@ class Engine:
             skills=skills or self.config.skills,
         )
         self.learned = self._read_learned()
+
+    def set_model(self, *, model: str | None = None, thinking: Thinking | None = None) -> None:
+        """Switch model (on the same endpoint) and thinking level from the next request on."""
+        profile = replace(self.config.model, model=model) if model else self.config.model
+        self.config = replace(self.config, model=profile, thinking=thinking or self.config.thinking)
 
     def _read_learned(self) -> str:
         if self.config.depth:
@@ -616,12 +623,16 @@ class Engine:
         answers from what it had. A second overrun raises ThinkingCapReached.
         """
 
+        params = {**self.config.model.params, **self.config.params}
+        if self.config.thinking != "auto":
+            params["reasoning_effort"] = self.config.thinking
+
         def request(extra: Sequence[Message] = ()) -> CompletionRequest:
             return CompletionRequest(
                 model=self.config.model.model,
                 messages=[*messages, *extra],
                 tools=self.schemas(),
-                params={**self.config.model.params, **self.config.params},
+                params=params,
             )
 
         if not cap:

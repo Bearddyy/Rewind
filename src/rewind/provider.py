@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -75,6 +75,46 @@ class Provider(Protocol):
 
 class ProviderError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class ModelInfo:
+    id: str
+    name: str = ""
+    """A description, where the server gives one (llama-swap does)."""
+    loaded: bool | None = None
+    vision: bool | None = None
+
+
+async def list_models(base_url: str, api_key: str | None = None) -> list[ModelInfo]:
+    """The endpoint's ``/models``, with llama-swap's extra fields when present."""
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    async with httpx.AsyncClient(timeout=10) as client:
+        response = await client.get(f"{base_url.rstrip('/')}/models", headers=headers)
+        response.raise_for_status()
+        data: Any = response.json()
+    listed = cast(dict[str, Any], data).get("data") if isinstance(data, dict) else None
+    items = cast(list[Any], listed) if isinstance(listed, list) else []
+    models: list[ModelInfo] = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        item = cast(dict[str, Any], raw)
+        model_id, name = item.get("id"), item.get("name")
+        if not isinstance(model_id, str):
+            continue
+        status, caps = item.get("status"), item.get("capabilities")
+        state = cast(dict[str, Any], status).get("value") if isinstance(status, dict) else None
+        vision = cast(dict[str, Any], caps).get("vision") if isinstance(caps, dict) else None
+        models.append(
+            ModelInfo(
+                id=model_id,
+                name=name if isinstance(name, str) else "",
+                loaded=state == "loaded" if isinstance(state, str) else None,
+                vision=vision if isinstance(vision, bool) else None,
+            )
+        )
+    return sorted(models, key=lambda m: m.id)
 
 
 class OpenAICompatible:

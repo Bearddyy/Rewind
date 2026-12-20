@@ -19,6 +19,9 @@ const state = {
   live: null, // reply being streamed: {content, reasoning, tools: []}
   reflecting: false, // the engine is asking whether to rewind the last turn
   reviewing: false, // a background memory/skills review is running
+  models: [], // what the endpoint offers: {id, name, loaded, vision}
+  modelsError: null,
+  defaultModel: "",
   source: null,
   pending: [], // images waiting to be sent: {media_type, data, url}
   defaultCwd: "",
@@ -202,61 +205,133 @@ function tokens(n) {
 function renderHeader() {
   $("#title").textContent = state.info?.title || (state.current ? "untitled" : "Rewind.");
   $("#cwd").textContent = state.info?.cwd || "";
-  $("#archive").hidden = !state.current;
-  $("#delete").hidden = !state.current;
+  $("#chat-menu").hidden = !state.current;
+  if (!state.current) $("#chat-actions").hidden = true;
   const saved = $("#saved");
   saved.hidden = !state.current;
   const text = `⟲ ${tokens(Math.max(0, state.saved))} saved`;
   saved.textContent = text;
   saved.dataset.text = text;
-  renderModes();
+  renderSettings();
 }
 
-// Memory and skills: each chat has a mode per feature; clicking cycles it.
+// Per-chat settings: model, thinking, memory and skills. Without a chat open,
+// they are what the next new chat starts with (kept in the browser).
 const MODES = ["learn", "use", "off"];
-const MODE_BARS = { learn: "▓▓", use: "▒", off: "░" };
 const MODE_HELP = {
   learn: "in the prompt, and updated as it learns",
   use: "in the prompt, read only",
   off: "not used",
 };
-const MODE_NAMES = { memory: ["memory", "MEM"], skills: ["skills", "SKL"] };
+const MODE_BARS = { learn: "▓▓", use: "▒", off: "░" };
+const THINKING = ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-function lastModes() {
+function prefs() {
   return {
     memory: localStorage.getItem("rewind.memory") || "learn",
     skills: localStorage.getItem("rewind.skills") || "learn",
+    model: localStorage.getItem("rewind.model") || null,
+    thinking: localStorage.getItem("rewind.thinking") || "auto",
   };
 }
 
-function renderModes() {
-  $("#modes").hidden = !state.current || !state.info;
-  if (!state.info) return;
-  for (const key of ["memory", "skills"]) {
-    const mode = state.info[key] || "learn";
-    const [name, short] = MODE_NAMES[key];
-    const button = $(`#mode-${key}`);
-    button.className = `mode ${mode}`;
-    button.dataset.short = `${short} ${mode}`;
-    button.title = `${name}: ${mode} (${MODE_HELP[mode]}). Click to change.`;
-    button.replaceChildren(
-      el("span", { class: "name", text: `${name} ${mode}` }),
-      el("span", { class: "bars", text: MODE_BARS[mode] }),
-    );
-  }
+function settings() {
+  const info = state.current ? state.info : null;
+  const base = info ? { memory: info.memory, skills: info.skills, model: info.model, thinking: info.thinking } : prefs();
+  return {
+    memory: base.memory || "learn",
+    skills: base.skills || "learn",
+    model: base.model || state.defaultModel,
+    thinking: base.thinking || "auto",
+  };
 }
 
-async function cycleMode(key) {
-  if (!state.current || !state.info) return;
-  const mode = MODES[(MODES.indexOf(state.info[key] || "learn") + 1) % MODES.length];
-  state.info = { ...state.info, [key]: mode };
-  localStorage.setItem(`rewind.${key}`, mode);
-  renderModes();
-  try {
-    await api("PATCH", `/api/sessions/${state.current}`, { [key]: mode });
-  } catch (error) {
-    alert(error.message);
+function renderSettings() {
+  const now = settings();
+  const chip = $("#settings-chip");
+  chip.replaceChildren(
+    el("span", { class: "bars", text: "▓▒░ " }),
+    `${now.model || "model"} · think ${now.thinking} · mem `,
+    el("span", { class: "bars", text: MODE_BARS[now.memory] }),
+    " · skl ",
+    el("span", { class: "bars", text: MODE_BARS[now.skills] }),
+    " ▾",
+  );
+  if ($("#settings").hidden) return;
+  const select = $("#set-model");
+  const ids = state.models.map((m) => m.id);
+  if (now.model && !ids.includes(now.model)) ids.unshift(now.model);
+  select.replaceChildren(
+    ...ids.map((id) => {
+      const model = state.models.find((m) => m.id === id);
+      const marks = `${model?.loaded ? " ●" : ""}${id === state.defaultModel ? " (default)" : ""}`;
+      return el("option", { value: id, text: id + marks });
+    }),
+  );
+  select.value = now.model;
+  const model = state.models.find((m) => m.id === now.model);
+  $("#model-desc").textContent = state.modelsError
+    ? `[error] ${state.modelsError}`
+    : [model?.name, model?.loaded ? "● loaded" : model?.loaded === false ? "not loaded: first reply waits for it" : ""]
+        .filter(Boolean)
+        .join(" · ");
+  const thinking = $("#set-thinking");
+  thinking.replaceChildren(
+    ...THINKING.map((t) => el("option", { value: t, text: t === "auto" ? "auto (server default)" : t })),
+  );
+  thinking.value = now.thinking;
+  for (const seg of document.querySelectorAll("#settings .seg")) {
+    const key = seg.dataset.key;
+    seg.replaceChildren(
+      ...MODES.map((mode) =>
+        el("button", {
+          type: "button",
+          class: mode === now[key] ? "on" : "",
+          title: `${key} ${mode}: ${MODE_HELP[mode]}`,
+          text: mode,
+          onclick: () => setSetting(key, mode),
+        }),
+      ),
+    );
   }
+  $("#settings-note").textContent = state.current
+    ? "This chat. New chats start with these too. Changing them restarts the prompt cache once."
+    : "For the next new chat.";
+}
+
+async function setSetting(key, value) {
+  localStorage.setItem(`rewind.${key}`, value);
+  if (state.current && state.info) {
+    state.info = { ...state.info, [key]: value };
+    try {
+      await api("PATCH", `/api/sessions/${state.current}`, { [key]: value });
+    } catch (error) {
+      alert(error.message);
+    }
+  }
+  renderSettings();
+}
+
+async function loadModels() {
+  try {
+    const data = await api("GET", "/api/models");
+    state.models = data.models;
+    state.modelsError = data.error || null;
+    if (data.default) state.defaultModel = data.default;
+  } catch (error) {
+    state.modelsError = error.message;
+  }
+  renderSettings();
+}
+
+function togglePopover(id, button, open) {
+  const pop = $(id);
+  const show = open ?? pop.hidden;
+  for (const other of document.querySelectorAll(".popover")) other.hidden = true;
+  for (const b of document.querySelectorAll("[aria-expanded]")) b.setAttribute("aria-expanded", "false");
+  pop.hidden = !show;
+  button.setAttribute("aria-expanded", String(show));
+  return show;
 }
 
 function toast(text) {
@@ -523,6 +598,10 @@ async function loadSessions() {
   state.sessions = data.sessions;
   state.defaultCwd = data.default_cwd;
   $("#model-name").textContent = data.model;
+  if (!state.defaultModel) {
+    state.defaultModel = data.model;
+    renderSettings();
+  }
   renderSidebar();
 }
 
@@ -644,7 +723,7 @@ async function newChat() {
   const cwd = prompt("Working folder for this chat", state.defaultCwd);
   if (cwd === null) return;
   try {
-    const info = await api("POST", "/api/sessions", { cwd: cwd.trim() || null, ...lastModes() });
+    const info = await api("POST", "/api/sessions", { cwd: cwd.trim() || null, ...prefs() });
     state.sessions.unshift(info);
     openSession(info.id);
     $("#input").focus();
@@ -690,7 +769,7 @@ async function send(event) {
   const text = input.value;
   if (state.running || (!text.trim() && !state.pending.length)) return;
   if (!state.current) {
-    const info = await api("POST", "/api/sessions", lastModes());
+    const info = await api("POST", "/api/sessions", prefs());
     state.sessions.unshift(info);
     openSession(info.id);
   }
@@ -778,11 +857,33 @@ $("#stop").addEventListener("click", stop);
 $("#new-chat").addEventListener("click", newChat);
 $(".brand .logo").addEventListener("click", () => openSession(null)); // back to the splash
 $("#title").addEventListener("click", renameChat);
-$("#archive").addEventListener("click", archiveChat);
-$("#delete").addEventListener("click", deleteChat);
-for (const button of document.querySelectorAll("#modes .mode")) {
-  button.addEventListener("click", () => cycleMode(button.dataset.key));
-}
+$("#chat-menu").addEventListener("click", (event) => {
+  event.stopPropagation();
+  togglePopover("#chat-actions", $("#chat-menu"));
+});
+$("#chat-actions").addEventListener("click", (event) => {
+  const action = event.target.closest("[data-action]")?.dataset.action;
+  if (!action) return;
+  $("#chat-actions").hidden = true;
+  ({ rename: renameChat, archive: archiveChat, delete: deleteChat })[action]();
+});
+$("#settings-chip").addEventListener("click", (event) => {
+  event.stopPropagation();
+  if (togglePopover("#settings", $("#settings-chip"))) {
+    renderSettings();
+    loadModels(); // fresh list, and which are loaded right now
+  }
+});
+$("#settings").addEventListener("click", (event) => event.stopPropagation());
+$("#set-model").addEventListener("change", (event) => setSetting("model", event.target.value));
+$("#set-thinking").addEventListener("change", (event) => setSetting("thinking", event.target.value));
+document.addEventListener("click", () => {
+  for (const pop of document.querySelectorAll(".popover")) pop.hidden = true;
+  for (const b of document.querySelectorAll("[aria-expanded]")) b.setAttribute("aria-expanded", "false");
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") document.dispatchEvent(new Event("click"));
+});
 $("#menu").addEventListener("click", () => document.getElementById("app").classList.toggle("drawer"));
 $("#file").addEventListener("change", (event) => {
   addFiles(event.target.files);

@@ -233,3 +233,30 @@ def test_leaving_learn_stops_a_running_review(tmp_path: Path) -> None:
     asyncio.run(go())
     assert not engine.reviewing
     assert [e.state for e in events if isinstance(e, Review)] == ["started", "cancelled"]
+
+
+def test_thinking_level_is_sent_as_reasoning_effort(tmp_path: Path) -> None:
+    engine, provider = make_engine(tmp_path, [says(text="a"), says(text="b")])
+    asyncio.run(engine.run("hi"))
+    assert "reasoning_effort" not in provider.requests[-1].params
+    engine.set_model(model="other-model", thinking="high")
+    asyncio.run(engine.run("again"))
+    assert provider.requests[-1].params["reasoning_effort"] == "high"
+    assert provider.requests[-1].model == "other-model"
+
+
+def test_web_model_and_thinking_per_chat(tmp_path: Path) -> None:
+    app = create_app(config(tmp_path, FakeProvider([says(text="hi")])))
+    with TestClient(app) as client:
+        models = client.get("/api/models").json()
+        assert models["models"] == [] and "error" in models  # the test endpoint isn't real
+        chat = client.post("/api/sessions", json={"model": "m-1", "thinking": "low"}).json()
+        client.post(f"/api/sessions/{chat['id']}/messages", json={"text": "hello"})
+        engine = app.state.manager.chats[chat["id"]].engine
+        assert (engine.config.model.model, engine.config.thinking) == ("m-1", "low")
+        client.patch(f"/api/sessions/{chat['id']}", json={"model": "m-2", "thinking": "max"})
+        assert (engine.config.model.model, engine.config.thinking) == ("m-2", "max")
+        client.patch(f"/api/sessions/{chat['id']}", json={"model": ""})
+        assert engine.config.model.model == "fake"  # back to the default
+        bad = client.patch(f"/api/sessions/{chat['id']}", json={"thinking": "lots"})
+        assert bad.status_code == 400
