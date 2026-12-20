@@ -4,7 +4,7 @@ from pathlib import Path
 
 from helpers import Reply, call, says, tool_text
 
-from rewind.agents import MESSAGE_PREFIX, AgentStatus
+from rewind.agents import MESSAGE_PREFIX, USER_STOPPED_MAIN, USER_STOPPED_NESTED, AgentStatus
 from rewind.config import ModelProfile
 from rewind.engine import Engine, EngineConfig
 from rewind.messages import AssistantMessage, Message, ToolMessage, UserMessage, joined_text
@@ -139,6 +139,7 @@ def test_user_stop_reports_that_the_user_stopped_it(tmp_path: Path) -> None:
         await engine.agents.stop(agent, by="user")
         assert agent.status == "stopped"
         assert "stopped by the user" in agent.result and "Tool calls made: 1" in agent.result
+        assert agent.result.endswith(USER_STOPPED_MAIN)
         assert engine.has_notes()
 
     asyncio.run(go())
@@ -223,7 +224,7 @@ def test_kill_and_wait_through_the_agents_tool(tmp_path: Path) -> None:
     engine = engine_for(tmp_path, router)
     asyncio.run(engine.run("main"))
     texts = results(engine)
-    assert "stopped by you" in texts[2]
+    assert "stopped by you" in texts[2] and USER_STOPPED_MAIN not in texts[2]
     notes = [
         joined_text(m.content) for m in engine.session.messages() if isinstance(m, UserMessage)
     ]
@@ -248,6 +249,32 @@ def test_nested_sub_agents_wait_for_their_own(tmp_path: Path) -> None:
     assert "parent done with child's help" in results(engine)[0]
     child = engine.agents.agents["a2"]
     assert child.parent == "a1" and child.ingested
+
+
+def test_user_stop_of_a_nested_agent_tells_its_parent_to_report_it(tmp_path: Path) -> None:
+    router = Router(
+        {
+            "main": [says(call("agent", prompt="parent")), says(text="main done")],
+            "parent": [
+                says(call("agent", prompt="child", wait=False)),
+                says(text="waiting on my child"),
+                says(text="the user stopped my child"),
+            ],
+            "child": [None],
+        }
+    )
+    engine = engine_for(tmp_path, router)
+
+    async def go() -> None:
+        run = asyncio.create_task(engine.run("main"))
+        while "a2" not in engine.agents.agents or "child" not in router.release:
+            await asyncio.sleep(0)
+        child = await engine.agents.stop(engine.agents.agents["a2"], by="user")
+        assert child.result.endswith(USER_STOPPED_NESTED)
+        await run
+
+    asyncio.run(go())
+    assert "the user stopped my child" in results(engine)[0]
 
 
 def test_web_stop_wakes_main_with_the_users_stop(tmp_path: Path) -> None:
@@ -303,6 +330,7 @@ def test_web_stop_wakes_main_with_the_users_stop(tmp_path: Path) -> None:
         last = chat.session.messages()
         note = last[-2]
         assert isinstance(note, User) and "stopped by the user" in joined_text(note.content)
+        assert USER_STOPPED_MAIN in joined_text(note.content)
         assert (
             isinstance(last[-1], AssistantMessage) and last[-1].content == "noted: you stopped it"
         )

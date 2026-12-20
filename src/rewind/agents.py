@@ -29,6 +29,14 @@ type Status = Literal["running", "paused", "interrupted", "done", "killed", "sto
 ENDED: frozenset[Status] = frozenset({"done", "killed", "stopped", "failed"})
 MESSAGE_PREFIX = "[From the agent that started you]"
 NOTE_TAG = "agent-note"
+USER_STOPPED_MAIN = (
+    "The user stopped it on purpose. Don't start it again or do its task another way "
+    "until you have asked the user and they say yes."
+)
+USER_STOPPED_NESTED = (
+    "The user stopped it on purpose. Don't start it again or do its task another way. "
+    "Say in your result that the user stopped it, so they can decide what happens next."
+)
 
 
 @dataclass(eq=False)
@@ -280,6 +288,10 @@ class AgentPool:
         who = "the user" if by == "user" else "you"
         agent.result = f"Sub-agent {agent.id} was stopped by {who} before it finished.\n"
         agent.result += f"Task: {_short(agent.task)}\n{_progress(agent)}"
+        if by == "user":
+            agent.result += "\n" + (
+                USER_STOPPED_MAIN if agent.parent is None else USER_STOPPED_NESTED
+            )
         self._end(agent, "stopped" if by == "user" else "killed")
         return agent
 
