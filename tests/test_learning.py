@@ -3,6 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from helpers import FakeProvider, call, make_engine, says, tool_text
@@ -203,3 +204,32 @@ def test_web_modes_per_chat(tmp_path: Path) -> None:
         assert client.patch(f"/api/sessions/{chat['id']}", json={"memory": "on"}).status_code == 400
         meta = tmp_path / "data" / "sessions" / f"{chat['id']}.meta.json"
         assert json.loads(meta.read_text())["skills"] == "learn"
+
+
+def test_leaving_learn_stops_a_running_review(tmp_path: Path) -> None:
+    engine, provider = make_engine(
+        tmp_path, [says(text="a")], tools=LEARNING, memory="learn", memory_review_turns=1
+    )
+    gate = asyncio.Event()
+    complete = provider.complete
+
+    async def slow(request: Any, on_delta: Any = None) -> Any:
+        if len(provider.requests) == 1:
+            provider.requests.append(request)
+            await gate.wait()  # the review's request never returns on its own
+        return await complete(request, on_delta)
+
+    provider.complete = slow  # type: ignore[method-assign]
+    events: list[object] = []
+    engine.subscribe(events.append)
+
+    async def go() -> None:
+        await engine.run("hi")
+        await asyncio.sleep(0)
+        assert engine.reviewing
+        engine.set_modes(memory="use")
+        await engine.settle()
+
+    asyncio.run(go())
+    assert not engine.reviewing
+    assert [e.state for e in events if isinstance(e, Review)] == ["started", "cancelled"]

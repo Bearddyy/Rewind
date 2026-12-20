@@ -100,7 +100,7 @@ class Reflection:
 class Review:
     """The background memory/skills review: started, then done or failed."""
 
-    state: Literal["started", "done", "failed"]
+    state: Literal["started", "done", "failed", "cancelled"]
     saved: tuple[str, ...] = ()
     """One line per memory or skill change it made."""
 
@@ -301,7 +301,15 @@ class Engine:
         return f"{rendered}\n{self.learned}" if self.learned else rendered
 
     def set_modes(self, *, memory: Mode | None = None, skills: Mode | None = None) -> None:
-        """Change the memory and skills modes; re-reads them into the system prompt."""
+        """Change the memory and skills modes; re-reads them into the system prompt.
+
+        Leaving learn stops a running review, so nothing is saved after that.
+        """
+        leaving = (memory not in (None, "learn") and self.config.memory == "learn") or (
+            skills not in (None, "learn") and self.config.skills == "learn"
+        )
+        if leaving and self._review is not None and not self._review.done():
+            self._review.cancel()
         self.config = replace(
             self.config,
             memory=memory or self.config.memory,
@@ -503,13 +511,14 @@ class Engine:
 
         fork.subscribe(on_event)
         self._emit(Review("started"))
-        state: Literal["done", "failed"] = "failed"
+        state: Literal["done", "failed", "cancelled"] = "failed"
         try:
             await fork.run(UserMessage.of(prompt))
             state = "done"
         except StepLimitExceeded:
             state = "done"  # what it saved stays saved
         except asyncio.CancelledError:
+            state = "cancelled"
             raise
         except Exception:
             state = "failed"
