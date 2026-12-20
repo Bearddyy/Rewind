@@ -1,0 +1,253 @@
+import asyncio
+import json
+from collections.abc import Coroutine
+from pathlib import Path
+from typing import Any
+
+from helpers import call, make_engine, says, shape, tool_text
+
+from rewind.messages import AssistantMessage, ToolMessage
+
+
+def run[T](coro: Coroutine[Any, Any, T]) -> T:
+    return asyncio.run(coro)
+
+
+PADDING = "".join(f"# filler line {i}\n" for i in range(20))
+
+
+def test_edit_episode_collapses_to_net_change(tmp_path: Path) -> None:
+    target = tmp_path / "app.py"
+    target.write_text(PADDING + "def fetch(url):\n    return get(url)\n")
+    engine, _ = make_engine(
+        tmp_path,
+        [
+            says(call("read", path="app.py")),
+            says(call("edit", path="app.py", edits=[{"old": "def fetch(uri):", "new": "x"}])),
+            says(
+                call(
+                    "edit",
+                    path="app.py",
+                    edits=[{"old": "    return get(url)", "new": "    return retry(get, url)"}],
+                )
+            ),
+            says(call("bash", command="true")),
+            says(text="done"),
+        ],
+    )
+    reply = run(engine.run("add retry"))
+    assert reply.content == "done"
+    assert target.read_text() == PADDING + "def fetch(url):\n    return retry(get, url)\n"
+    messages = engine.session.messages()
+    assert shape(messages) == ["U", "A:edit", "T:edit", "A:read", "T:read", "A:bash", "T:bash", "A"]
+    edit_call = messages[1]
+    assert isinstance(edit_call, AssistantMessage)
+    edits = json.loads(edit_call.tool_calls[0].arguments)["edits"]
+    assert edits == [{"old": "    return get(url)\n", "new": "    return retry(get, url)\n"}]
+    assert "retry(get, url)" in tool_text(messages[4])  # the read shows the final file
+
+
+def test_episode_collapses_when_model_replies(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text(PADDING + "one\ntwo\n")
+    engine, _ = make_engine(
+        tmp_path,
+        [
+            says(call("edit", path="a.txt", edits=[{"old": "nope", "new": "x"}])),
+            says(call("edit", path="a.txt", edits=[{"old": "two", "new": "2"}])),
+            says(text="changed it"),
+        ],
+    )
+    run(engine.run("edit"))
+    assert shape(engine.session.messages()) == ["U", "A:edit", "T:edit", "A"]
+
+
+def test_failed_episode_is_kept_so_the_error_stays_visible(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text("one\n")
+    engine, _ = make_engine(
+        tmp_path,
+        [
+            says(call("edit", path="a.txt", edits=[{"old": "nope", "new": "x"}])),
+            says(text="could not"),
+        ],
+    )
+    run(engine.run("edit"))
+    assert shape(engine.session.messages()) == ["U", "A:edit", "T:edit!", "A"]
+
+
+def test_new_file_episode_becomes_write(tmp_path: Path) -> None:
+    engine, _ = make_engine(
+        tmp_path,
+        [
+            says(call("write", path="n.txt", content="a\nb\n")),
+            says(call("edit", path="n.txt", edits=[{"old": "b", "new": "c"}])),
+            says(text="ok"),
+        ],
+    )
+    run(engine.run("make file"))
+    messages = engine.session.messages()
+    assert shape(messages) == ["U", "A:write", "T:write", "A"]
+    write = messages[1]
+    assert isinstance(write, AssistantMessage)
+    assert json.loads(write.tool_calls[0].arguments)["content"] == "a\nc\n"
+
+
+def test_invalid_call_is_removed_once_a_valid_call_follows(tmp_path: Path) -> None:
+    engine, _ = make_engine(
+        tmp_path,
+        [
+            says(call("bash", cmd="echo hi")),  # wrong argument name
+            says(call("bash", raw="{not json")),
+            says(call("bash", command="echo hi")),
+            says(text="hi"),
+        ],
+    )
+    run(engine.run("say hi"))
+    messages = engine.session.messages()
+    assert shape(messages) == ["U", "A:bash", "T:bash", "A"]
+    assert tool_text(messages[2]).strip() == "hi"
+
+
+def test_rewind_drop_work_keeps_call_and_note(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text("x\n")
+    engine, provider = make_engine(
+        tmp_path,
+        [
+            says(call("bash", command="echo setup")),
+            says(call("edit", path="a.txt", edits=[{"old": "x", "new": "y"}])),
+            says(call("rewind", to="drop_work", summary="Set up and changed a.txt to y.")),
+            says(text="all done"),
+        ],
+    )
+    run(engine.run("do it"))
+    messages = engine.session.messages()
+    assert shape(messages) == ["U", "A:rewind", "T:rewind", "A"]
+    note = tool_text(messages[2])
+    assert "a.txt" in note and "echo setup" in note
+    # The model saw the rewound context on its final request.
+    assert shape(provider.requests[-1].messages)[1:] == ["U", "A:rewind", "T:rewind"]
+
+
+def test_rewind_to_point_and_menu(tmp_path: Path) -> None:
+    def rewind_to_first_step() -> AssistantMessage:
+        first_step = engine.session.view[1].id  # the "echo one" step
+        return says(call("rewind", to=first_step[:5], summary="two ran"))
+
+    engine, provider = make_engine(
+        tmp_path,
+        [
+            says(call("bash", command="echo one")),
+            says(call("bash", command="echo two")),
+            says(call("rewind")),
+            rewind_to_first_step,
+            says(text="ok"),
+        ],
+    )
+    run(engine.run("go"))
+    messages = engine.session.messages()
+    assert shape(messages) == ["U", "A:bash", "T:bash", "A:rewind", "T:rewind", "A"]
+    note = tool_text(messages[4])
+    assert "echo two" in note and "echo one" not in note
+    menu_text = tool_text(provider.requests[3].messages[-1])
+    assert "Rewind points" in menu_text and "bash(echo one)" in menu_text
+
+
+def test_trim_last_alongside_next_call(tmp_path: Path) -> None:
+    engine, _ = make_engine(
+        tmp_path,
+        [
+            says(call("bash", command="seq 1 500")),
+            says(
+                call("rewind", to="trim_last", summary="succeeded"),
+                call("bash", command="echo next"),
+            ),
+            says(text="ok"),
+        ],
+    )
+    run(engine.run("count"))
+    messages = engine.session.messages()
+    assert shape(messages) == ["U", "A:bash", "T:bash", "A:bash", "T:bash", "A"]
+    assert tool_text(messages[2]) == "[output removed from context] succeeded"
+    assert tool_text(messages[4]).strip() == "next"
+
+
+def test_rewind_must_be_alone(tmp_path: Path) -> None:
+    engine, _ = make_engine(
+        tmp_path,
+        [
+            says(call("bash", command="echo a")),
+            says(call("rewind", to="drop_work", summary="s"), call("bash", command="echo b")),
+            says(text="ok"),
+        ],
+    )
+    run(engine.run("x"))
+    messages = engine.session.messages()
+    results = [m for m in messages if isinstance(m, ToolMessage) and m.name == "rewind"]
+    assert results and results[0].is_error
+
+
+def test_large_output_gets_trim_hint(tmp_path: Path) -> None:
+    engine, _ = make_engine(tmp_path, [says(call("bash", command="seq 1 2000")), says(text="ok")])
+    run(engine.run("x"))
+    assert "trim_last" in tool_text(engine.session.messages()[2])
+
+
+def test_failed_call_stays_if_another_tool_runs_before_the_retry(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text("x\n")
+    engine, _ = make_engine(
+        tmp_path,
+        [
+            says(call("bash", cmd="echo hi")),  # invalid
+            says(call("read", path="a.txt")),  # a different tool: the model moved on
+            says(call("bash", command="echo hi")),
+            says(text="ok"),
+        ],
+    )
+    run(engine.run("x"))
+    assert shape(engine.session.messages()) == [
+        "U", "A:bash", "T:bash!", "A:read", "T:read", "A:bash", "T:bash", "A",
+    ]  # fmt: skip
+
+
+def test_unknown_tool_name_is_corrected_by_any_valid_call(tmp_path: Path) -> None:
+    engine, _ = make_engine(
+        tmp_path,
+        [
+            says(call("shell", command="echo hi")),
+            says(call("bash", command="echo hi")),
+            says(text="ok"),
+        ],
+    )
+    run(engine.run("x"))
+    assert shape(engine.session.messages()) == ["U", "A:bash", "T:bash", "A"]
+
+
+def test_user_turn_between_keeps_the_failed_call(tmp_path: Path) -> None:
+    engine, _ = make_engine(
+        tmp_path,
+        [
+            says(call("bash", cmd="echo hi")),  # invalid
+            says(text="That call failed."),
+            says(call("bash", command="echo hi")),
+            says(text="ok"),
+        ],
+    )
+    run(engine.run("x"))
+    run(engine.run("try again"))
+    assert shape(engine.session.messages()) == [
+        "U", "A:bash", "T:bash!", "A", "U", "A:bash", "T:bash", "A",
+    ]  # fmt: skip
+
+
+def test_retry_keeps_its_text_and_reasoning(tmp_path: Path) -> None:
+    from rewind.messages import AssistantMessage as A
+
+    retry = A(content="Fixing the argument.", reasoning="wrong key", tool_calls=(
+        call("bash", command="echo hi"),
+    ))  # fmt: skip
+    engine, _ = make_engine(
+        tmp_path, [says(call("bash", cmd="echo hi")), retry, says(text="ok")]
+    )
+    run(engine.run("x"))
+    messages = engine.session.messages()
+    assert shape(messages) == ["U", "A:bash", "T:bash", "A"]
+    assert messages[1] == retry

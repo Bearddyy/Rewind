@@ -1,0 +1,50 @@
+[project]
+name = "rewind-harness"
+version = "0.1.0"
+description = "Rewind. A typed Python agent harness built around rewinding its own context."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+dependencies = [
+    "pydantic>=2.7",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "pyright>=1.1.380",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+rewind = "rewind.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rewind"]
+
+[tool.pyright]
+include = ["src", "tests"]
+exclude = ["src/rewind/tools/_kernel.py"]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+venvPath = "."
+venv = ".venv"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+# Runs in arbitrary (old) interpreters: keep it plain.
+"src/rewind/tools/_kernel.py" = ["UP", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

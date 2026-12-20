@@ -1,0 +1,113 @@
+```
+░▒▓█ ██████╗ ███████╗██╗    ██╗██╗███╗   ██╗██████╗      █▓▒░
+     ██╔══██╗██╔════╝██║    ██║██║████╗  ██║██╔══██╗
+     ██████╔╝█████╗  ██║ █╗ ██║██║██╔██╗ ██║██║  ██║
+     ██╔══██╗██╔══╝  ██║███╗██║██║██║╚██╗██║██║  ██║
+     ██║  ██║███████╗╚███╔███╔╝██║██║ ╚████║██████╔╝██╗
+░▒▓█ ╚═╝  ╚═╝╚══════╝ ╚══╝╚══╝ ╚═╝╚═╝  ╚═══╝╚═════╝ ╚═╝ █▓▒░
+```
+
+# Rewind.
+
+A typed Python agent harness for Linux coding, built around one idea: **the agent's
+context is editable, and the harness keeps it clean.** Failed tool calls, fumbled
+edits, bulky output and finished detours are rewound out of the context and
+replaced with what the agent should have seen, while the full log keeps everything.
+
+Rewind. talks to any OpenAI-compatible endpoint (llama.cpp, llama-swap, vLLM, …).
+
+## Install
+
+```sh
+pip install rewind-harness        # or: uv tool install rewind-harness
+rewind                            # REPL in the current directory
+rewind "fix the failing test"     # one-shot
+```
+
+Configuration is by environment variable:
+
+| variable | default |
+| --- | --- |
+| `REWIND_BASE_URL` | `http://localhost:8080/v1` |
+| `REWIND_MODEL` | `general-nemochonk-nano` |
+| `REWIND_API_KEY` | none |
+| `REWIND_EDITOR_MODEL`, `REWIND_SELECTOR_MODEL` | same as `REWIND_MODEL` |
+| `REWIND_PYTHON` | a venv in the data directory, used by the `python` tool |
+| `REWIND_DATA_DIR` | `$XDG_DATA_HOME/rewind` |
+
+In the REPL, `@image.png` attaches an image and Ctrl+C interrupts a turn.
+
+## How the context stays clean
+
+The session is an append-only JSONL log. What the model sees is a *view* of it.
+The view only ever changes by appending, or by a **cut**: remove everything from
+one entry to the end and append replacements. Cuts only touch the tail, so the
+prefix stays byte-identical and prompt caches keep working.
+
+Cuts made by the harness itself:
+
+- **Failed calls.** A step whose tool calls all failed validation (bad JSON, wrong
+  arguments, unknown tool) is removed when the very next step retries the same
+  tool validly. If another tool is called in between, the failure stays.
+- **Edit episodes.** A run of `read`/`edit`/`write` calls on one file collapses,
+  once the agent moves on, into one canonical edit computed from the file's
+  before/after diff, plus a read of the final file if it read it. Failed edits
+  and stale reads disappear; the agent's memory of the file is correct.
+
+Cuts made by the agent, with the `rewind` tool:
+
+- `rewind()` lists points; `rewind(to=ID, summary=...)` keeps that point and
+  removes everything after it. `drop_work` and `drop_last` are shortcuts.
+- `trim_last` keeps the previous call but replaces its output with a short
+  summary ("succeeded"). It can be sent alongside the next tool call, so it
+  costs no extra round trip.
+- The rewind note is written by code, not the model: files edited, commands run.
+  Python cells in the removed part become one combined `python` call, since the
+  interpreter keeps their state. Rewinds never undo files, packages or processes.
+
+## Tools
+
+Subclassing `Tool` registers a tool. Parameters are a pydantic model taken from
+the generic argument:
+
+```python
+from pydantic import Field
+from rewind import Tool, ToolContext, ToolParams, ToolResult
+
+
+class WordCountParams(ToolParams):
+    path: str = Field(description="File to count.")
+
+
+class WordCount(Tool[WordCountParams]):
+    name = "word_count"
+    description = "Count words in a file."
+
+    async def run(self, args: WordCountParams, ctx: ToolContext) -> ToolResult:
+        text = ctx.resolve(args.path).read_text()
+        return ToolResult.text(str(len(text.split())))
+```
+
+Tools get a `ToolContext`: the session (and so the context itself), the tool
+set, `sh()` for commands, `spawn_agent()` for sub-agents, and `after_step()` to
+rewrite the context once their step is complete. Optional hooks: `touches()`
+(join edit episodes) and `rewind_note()` (add a line to rewind notes).
+
+Plugins are loaded from `~/.config/rewind/tools/*.py`, `.rewind/tools/*.py` and
+the `rewind.tools` entry-point group.
+
+Built-ins: `bash`, `read`, `edit`, `write`, `python` (persistent notebook-style
+interpreter in its own environment), `agent` (sub-agent), `rewind`.
+
+## Development
+
+```sh
+uv venv && uv pip install -e '.[dev]'
+.venv/bin/pytest && .venv/bin/pyright && .venv/bin/ruff check
+```
+
+## Status
+
+Early. Planned next: an eval harness for edit and tool-calling strategies, intent
+`read`/`edit` via sub-agents, deferred tools behind `find_tool`, a Textual TUI, a
+web/PWA chat UI for the phone, and computer use.
