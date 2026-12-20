@@ -167,6 +167,8 @@ class Tool[P: ToolParams](ABC):
     """List this tool's removed calls in rewind notes (off for tools that leave stand-ins)."""
     concurrent: ClassVar[bool] = False
     """Calls of this tool next to each other in one step run at the same time."""
+    companions: ClassVar[tuple[str, ...]] = ()
+    """Tools that come with this one when it is picked by name (rewind brings its helpers)."""
 
     def __init_subclass__(cls, *, register: bool = True, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -300,18 +302,27 @@ class ToolSet:
 
     @classmethod
     def from_registry(
-        cls, names: Iterable[str] | None = None, *, source: ToolRegistry | None = None
+        cls,
+        names: Iterable[str] | None = None,
+        *,
+        source: ToolRegistry | None = None,
+        exclude: Iterable[str] = (),
     ) -> ToolSet:
+        """Instances of the named tools (all registered ones if None), with their companions."""
         source = source or registry
+        left_out = set(exclude)
         if names is None:
-            return cls(tool_cls() for tool_cls in source)
-        classes: list[type[Tool[Any]]] = []
+            return cls(tool_cls() for tool_cls in source if tool_cls.name not in left_out)
+        classes: dict[str, type[Tool[Any]]] = {}
         for name in names:
             tool_cls = source.get(name)
             if tool_cls is None:
                 raise KeyError(f"unknown tool {name!r}; registered: {', '.join(source.names())}")
-            classes.append(tool_cls)
-        return cls(tool_cls() for tool_cls in classes)
+            for picked in (name, *tool_cls.companions):
+                picked_cls = source.get(picked)
+                if picked_cls is not None and picked not in left_out:
+                    classes.setdefault(picked, picked_cls)
+        return cls(tool_cls() for tool_cls in classes.values())
 
     def get(self, name: str) -> Tool[Any] | None:
         return self._tools.get(name)

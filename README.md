@@ -103,8 +103,14 @@ Cuts made by the harness itself:
 
 Cuts made by the agent, with the `rewind` tool:
 
-- `rewind()` lists points; `rewind(to=ID, summary=...)` keeps that point and
-  removes everything after it. `drop_work` and `drop_last` are shortcuts.
+- `rewind_points()` lists points with the context each frees;
+  `rewind(to=ID, summary=...)` keeps that point and removes everything after
+  it. `drop_work` and `drop_last` are shortcuts. Both arguments are always
+  required, so the call has one shape everywhere.
+- At the end of a turn the engine asks whether to rewind it, listing the points.
+  The answer is `rewind_turn(to, keep_reply, summary)`, again all required;
+  `keep_reply` keeps the reply's text after the summary. A call it can't use (a
+  missing argument, a bad point) gets one more go, with the reason.
 - `trim_last` keeps the previous call but replaces its output with a short
   summary ("succeeded"). It can be sent alongside the next tool call, so it
   costs no extra round trip.
@@ -165,7 +171,9 @@ Plugins are loaded from `~/.config/rewind/tools/*.py`, `.rewind/tools/*.py` and
 the `rewind.tools` entry-point group.
 
 Built-ins: `bash`, `read`, `edit`, `write`, `python` (persistent notebook-style
-interpreter in its own environment), `agent` (sub-agent), `rewind`, `memory`,
+interpreter in its own environment), `agent` (offloads a task to a sub-agent,
+which gets only the prompt and, with `rewind`, a short Rewind brief), `agents`,
+`rewind` (picking it by name brings `rewind_points` and `rewind_turn`), `memory`,
 `skill_view`, `skill_manage`.
 
 ## Development

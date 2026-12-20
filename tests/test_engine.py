@@ -137,7 +137,7 @@ def test_rewind_to_point_and_menu(tmp_path: Path) -> None:
         [
             says(call("bash", command="echo one")),
             says(call("bash", command="echo two")),
-            says(call("rewind")),
+            says(call("rewind_points")),
             rewind_to_first_step,
             says(text="ok"),
         ],

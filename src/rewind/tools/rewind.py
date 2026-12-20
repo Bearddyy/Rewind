@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
-from typing import Literal
 
 from pydantic import Field
 
@@ -40,61 +39,45 @@ TRUST_LINE = (
 )
 
 
+REWIND_TOOLS = frozenset({"rewind", "rewind_points", "rewind_turn"})
+"""The rewind family: never hinted at, never listed in rewind notes."""
+
+_TO = (
+    "A point id from rewind_points() (it stays; everything after it goes), 'drop_work' "
+    "(everything after the user's latest message), 'drop_last' (your previous tool step) or "
+    "'trim_last' (the previous step's output only)."
+)
+_SUMMARY = (
+    "Your only memory of what goes. Terse: results, facts you will need, what the user still "
+    "wants. If you were asked to do or answer something, restate the answer. Your tool calls "
+    "are listed for you; their results are not. For trim_last a word will do, e.g. 'ok'."
+)
+
+
 class RewindParams(ToolParams):
-    to: str | None = Field(
-        default=None,
-        description=(
-            "Point id (it stays; everything after it goes), 'drop_work' (everything after the "
-            "user's latest message), 'drop_last' (your previous tool step), 'trim_last' (the "
-            "previous step's output only) or 'list_all'. Omit to list points."
-        ),
-    )
-    then: Literal["auto", "stop", "continue"] = Field(
-        default="auto",
-        description=(
-            "'stop' ends your turn and the summary becomes your reply. 'continue' carries on. "
-            "'auto' stops if you went back past the user's latest message."
-        ),
-    )
-    keep_reply: bool | None = Field(
-        default=None,
-        description=(
-            "End-of-turn check only, and required there. true: your last reply's text stays as "
-            "sent, after the summary; its thinking goes. false: the summary replaces the reply, "
-            "so whatever the user needs from it must be in the summary."
-        ),
-    )
-    summary: str | None = Field(
-        default=None,
-        description=(
-            "Required unless listing. Your only memory of what goes. Terse: results, facts you "
-            "will need, what the user still wants. If you were asked to do or answer something, "
-            "restate the answer. Your tool calls are listed for you; their results are not. For "
-            "trim_last a word will do, e.g. 'ok'."
-        ),
-    )
+    to: str = Field(description=_TO)
+    summary: str = Field(description=_SUMMARY)
 
 
 class Rewind(Tool[RewindParams]):
     name = "rewind"
     description = (
         "Edit your context: keep a point, remove everything after it (your work, your replies, "
-        "user messages) and leave your summary in its place. rewind() lists points; "
-        "rewind(to=ID, summary=...) goes back to one. drop_work and drop_last need no listing. "
-        "Call these alone. trim_last swaps the previous step's output for the summary and may "
-        "go with your next call. Only context changes; files and processes stay as they are."
+        "user messages) and leave your summary in its place. rewind_points() lists the points. "
+        "Call it alone, except trim_last, which swaps the previous step's output for the "
+        "summary and may go with your next call. Going back past the user's latest message "
+        "ends your turn and the summary is your reply. Only context changes; files and "
+        "processes stay as they are."
     )
+    companions = ("rewind_points", "rewind_turn")
 
     async def run(self, args: RewindParams, ctx: ToolContext) -> ToolResult:
-        to = (args.to or "").strip()
+        to = args.to.strip()
         view = ctx.session.view
         current = ctx.session.index(ctx.step.id)
-        if to in ("", "list_all"):
-            points = menu(view, current, None if to == "list_all" else MENU_LIMIT)
-            if points.startswith("Rewind points"):
-                points += "\n" + MENU_FOOTER
-            return ToolResult.text(points)
-        summary = (args.summary or "").strip()
+        if to in ("list", "list_all"):
+            return ToolResult.text(points(view, current, None if to == "list_all" else MENU_LIMIT))
+        summary = args.summary.strip()
         if not summary:
             return ToolResult.error("summary is required (it is your memory of what is removed)")
         if to == "trim_last":
@@ -110,7 +93,7 @@ class Rewind(Tool[RewindParams]):
         removed = list(view[cut:current])
         call = ctx.call
         step = ctx.step
-        stop = args.then == "stop" or (args.then == "auto" and cut <= turn_start(view, current))
+        stop = cut <= turn_start(view, current)
 
         async def apply() -> None:
             replacement = await rewound_step(
@@ -187,6 +170,67 @@ class Rewind(Tool[RewindParams]):
 
         ctx.after_step(apply)
         return ToolResult.text("Trimmed.")
+
+
+class RewindPointsParams(ToolParams):
+    all: bool = Field(
+        default=False, description=f"Also list points older than the latest {MENU_LIMIT}."
+    )
+
+
+class RewindPoints(Tool[RewindPointsParams]):
+    name = "rewind_points"
+    description = (
+        "List the points you can rewind to, with the context each would free. Use it whenever "
+        "you are unsure what to rewind or how much it would save; then rewind(to=ID, "
+        "summary=...)."
+    )
+    listed_on_rewind = False
+
+    async def run(self, args: RewindPointsParams, ctx: ToolContext) -> ToolResult:
+        view = ctx.session.view
+        current = ctx.session.index(ctx.step.id)
+        return ToolResult.text(points(view, current, None if args.all else MENU_LIMIT))
+
+
+class RewindTurnParams(ToolParams):
+    to: str = Field(
+        description="A point id from the check's list (it stays; everything after it goes) or "
+        "'drop_work' (everything after the user's latest message)."
+    )
+    keep_reply: bool = Field(
+        description="true: your reply's text stays as sent, after the summary; its thinking "
+        "goes. false: the summary replaces the reply, so whatever the user needs from it must "
+        "be in the summary."
+    )
+    summary: str = Field(description=_SUMMARY)
+
+
+class RewindTurn(Tool[RewindTurnParams]):
+    name = "rewind_turn"
+    description = (
+        "Only for the end-of-turn check, after your reply is sent: rewind the turn. "
+        "Mid-turn, use rewind."
+    )
+    listed_on_rewind = False
+
+    async def run(self, args: RewindTurnParams, ctx: ToolContext) -> ToolResult:
+        return ToolResult.error(TURN_ONLY)
+
+
+TURN_HOW = "rewind_turn(to=ID, keep_reply=..., summary=...)"
+"""How the end-of-turn check's points list says to use a point."""
+TURN_ONLY = (
+    "rewind_turn only answers the end-of-turn check. Mid-turn, use rewind(to=..., summary=...)."
+)
+
+
+def points(view: Sequence[MessageEntry], current: int, limit: int | None) -> str:
+    """The rewind points list with its footer, as rewind_points() shows it."""
+    listed = menu(view, current, limit)
+    if listed.startswith("Rewind points"):
+        listed += "\n" + MENU_FOOTER
+    return listed
 
 
 def turn_start(view: Sequence[MessageEntry], current: int) -> int:
@@ -274,7 +318,7 @@ def listed_calls(tools: ToolSet, removed: Sequence[MessageEntry]) -> str:
             continue
         for call in message.tool_calls:
             tool = tools.get(call.name)
-            if tool is None or call.name == "rewind" or not tool.listed_on_rewind:
+            if tool is None or call.name in REWIND_TOOLS or not tool.listed_on_rewind:
                 continue
             described = _describe_call(call)
             if not shown or shown[-1] != described:
@@ -290,7 +334,7 @@ def _step_key(removed: Sequence[MessageEntry]) -> str:
     for entry in removed:
         message = entry.message
         if isinstance(message, AssistantMessage) and message.tool_calls:
-            if all(c.name == "rewind" for c in message.tool_calls):
+            if all(c.name in REWIND_TOOLS for c in message.tool_calls):
                 continue
             described = "; ".join(_describe_call(c) for c in message.tool_calls)
             return hashlib.sha1(described.encode()).hexdigest()[:12]
@@ -318,12 +362,12 @@ def resolve_target(to: str, view: Sequence[MessageEntry], current: int) -> int |
             return "drop_last: there is no tool step right before this one."
         return current - len(previous.entries)
     if to == "all":
-        return "to='all' is not supported; use 'drop_work', or rewind() to list points."
+        return "to='all' is not supported; use 'drop_work', or rewind_points() to list points."
     matches = [i for i in range(current) if view[i].id == to]
     if not matches and len(to) >= MIN_PREFIX:
         matches = [i for i in range(current) if view[i].id.startswith(to)]
     if not matches:
-        return f"{to!r} is not a rewind point. Call rewind() to list them."
+        return f"{to!r} is not a rewind point. rewind_points() lists them."
     if len(matches) > 1:
         return f"{to!r} matches several points; give more of the id."
     index = matches[0]
@@ -335,7 +379,14 @@ def resolve_target(to: str, view: Sequence[MessageEntry], current: int) -> int |
     return cut
 
 
-def menu(view: Sequence[MessageEntry], current: int, limit: int | None, *, first: int = 0) -> str:
+def menu(
+    view: Sequence[MessageEntry],
+    current: int,
+    limit: int | None,
+    *,
+    first: int = 0,
+    how: str = "rewind(to=ID, summary=...)",
+) -> str:
     rows: list[str] = []
     for index in range(first, current):
         entry = view[index]
@@ -353,11 +404,11 @@ def menu(view: Sequence[MessageEntry], current: int, limit: int | None, *, first
         hidden = len(rows) - limit
         rows = rows[-limit:]
     header = (
-        "Rewind points (id | context freed | what it is). rewind(to=ID, summary=...) keeps the "
-        "point and removes everything after it."
+        f"Rewind points (id | context freed | what it is). {how} keeps the point and removes "
+        "everything after it."
     )
     if hidden:
-        header += f" {hidden} older points hidden; to='list_all' shows them."
+        header += f" {hidden} older points hidden; rewind_points(all=true) shows them."
     return "\n".join([header, *rows])
 
 

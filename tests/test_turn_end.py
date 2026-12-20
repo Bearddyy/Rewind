@@ -43,7 +43,7 @@ def test_rewinding_past_the_turn_ends_it_with_the_summary_as_the_reply(tmp_path:
             says(text="linked list code"),
             says(call("bash", command="echo website")),
             says(text="here is a file"),
-            says(call("rewind")),
+            says(call("rewind_points")),
             rewind_to_linked_list,
             # no more replies: another model call would fail the test
         ],
@@ -67,30 +67,28 @@ def test_rewinding_past_the_turn_ends_it_with_the_summary_as_the_reply(tmp_path:
 def test_continuing_rewind_keeps_a_short_call_and_puts_the_summary_in_the_note(
     tmp_path: Path,
 ) -> None:
-    def rewind_continue() -> AssistantMessage:
-        return says(
-            call("rewind", to=first_reply_id(engine), summary="Checked; fine.", then="continue")
-        )
+    def rewind_to_first_step() -> AssistantMessage:
+        return says(call("rewind", to=first_reply_id(engine), summary="Checked; fine."))
 
     engine, _ = make_engine(
         tmp_path,
-        [says(text="one"), says(call("bash", command="true")), rewind_continue, says(text="ok")],
+        [
+            says(call("bash", command="true")),
+            says(call("bash", command="echo two")),
+            rewind_to_first_step,
+            says(text="ok"),
+        ],
     )
-
-    async def go() -> None:
-        await engine.run("first")
-        await engine.run("second")
-
-    run(go())
+    run(engine.run("go"))
     messages = engine.session.messages()
-    assert shape(messages) == ["U", "A", "A:rewind", "T:rewind", "A"]
-    rewind_call = messages[2]
+    assert shape(messages) == ["U", "A:bash", "T:bash", "A:rewind", "T:rewind", "A"]
+    rewind_call = messages[3]
     assert isinstance(rewind_call, AssistantMessage)
     assert json.loads(rewind_call.tool_calls[0].arguments) == {"to": first_reply_id(engine)}
-    assert "Summary: Checked; fine." in tool_text(messages[3])
+    assert "Summary: Checked; fine." in tool_text(messages[4])
 
 
-def test_rewind_within_the_turn_continues_unless_told_to_stop(tmp_path: Path) -> None:
+def test_rewind_within_the_turn_continues(tmp_path: Path) -> None:
     engine, _ = make_engine(
         tmp_path,
         [
@@ -102,17 +100,19 @@ def test_rewind_within_the_turn_continues_unless_told_to_stop(tmp_path: Path) ->
     reply = run(engine.run("go"))
     assert reply.content == "continued"
 
-    engine, provider = make_engine(
+
+def test_rewind_turn_mid_turn_is_refused(tmp_path: Path) -> None:
+    engine, _ = make_engine(
         tmp_path,
         [
             says(call("bash", command="true")),
-            says(call("rewind", to="drop_work", summary="Done.", then="stop")),
+            says(call("rewind_turn", to="drop_work", keep_reply=True, summary="s")),
+            says(text="ok"),
         ],
     )
-    reply = run(engine.run("go"))
-    assert shape(engine.session.messages()) == ["U", "A"]
-    assert reply.content.startswith("Done.")
-    assert not provider.replies
+    run(engine.run("go"))
+    refused = engine.session.messages()[4]
+    assert "only answers the end-of-turn check" in tool_text(refused)
 
 
 # -- end-of-turn reflection ---------------------------------------------------------
@@ -142,7 +142,9 @@ def test_reflection_replaces_the_whole_turn_with_the_summary(tmp_path: Path) -> 
                 content="", reasoning="let me count", tool_calls=(call("bash", command="seq 48"),)
             ),
             AssistantMessage(content="There are 48 lines.", reasoning="it printed 48"),
-            says(call("rewind", to="drop_work", summary="The answer is 48.", keep_reply=False)),
+            says(
+                call("rewind_turn", to="drop_work", summary="The answer is 48.", keep_reply=False)
+            ),
         ],
     )
     turn_then_settle(engine)
@@ -160,7 +162,9 @@ def test_reflection_on_a_turn_without_tools(tmp_path: Path) -> None:
         tmp_path,
         [
             AssistantMessage(content="48", reasoning="long working " * 40),
-            says(call("rewind", to="drop_work", summary="The answer is 48.", keep_reply=False)),
+            says(
+                call("rewind_turn", to="drop_work", summary="The answer is 48.", keep_reply=False)
+            ),
         ],
     )
     turn_then_settle(engine, "what is 6 * 8?")
@@ -181,7 +185,10 @@ def test_reflection_may_rewind_into_earlier_turns(tmp_path: Path) -> None:
     def rewind_to_first_answer() -> AssistantMessage:
         return says(
             call(
-                "rewind", to=first_reply_id(engine), summary="Second part: done.", keep_reply=False
+                "rewind_turn",
+                to=first_reply_id(engine),
+                summary="Second part: done.",
+                keep_reply=False,
             )
         )
 
@@ -250,7 +257,7 @@ def test_new_message_waits_briefly_for_reflection(tmp_path: Path) -> None:
         [
             says(call("bash", command="true")),
             says(text="first done"),
-            says(call("rewind", to="drop_work", summary="First: done.", keep_reply=False)),
+            says(call("rewind_turn", to="drop_work", summary="First: done.", keep_reply=False)),
             says(text="second done"),
         ],
         delay=0.05,
@@ -289,7 +296,7 @@ def test_reflection_can_keep_the_reply_after_the_summary(tmp_path: Path) -> None
         [
             says(call("bash", command="seq 48")),
             says(text="There are 48 lines."),
-            says(call("rewind", to="drop_work", summary="Counted with seq.", keep_reply=True)),
+            says(call("rewind_turn", to="drop_work", summary="Counted with seq.", keep_reply=True)),
         ],
     )
     turn_then_settle(engine)
@@ -305,15 +312,62 @@ def test_reflection_without_keep_reply_gets_one_more_go(tmp_path: Path) -> None:
         [
             says(call("bash", command="true")),
             says(text="Done."),
-            says(call("rewind", to="drop_work", summary="Did it.")),
-            says(call("rewind", to="drop_work", summary="Did it.", keep_reply=True)),
+            says(call("rewind_turn", to="drop_work", summary="Did it.")),
+            says(call("rewind_turn", to="drop_work", summary="Did it.", keep_reply=True)),
         ],
     )
     turn_then_settle(engine)
-    retry = provider.requests[-1].messages[-1]
-    assert "keep_reply is required" in tool_text(retry)
+    retry = tool_text(provider.requests[-1].messages[-1])
+    assert "keep_reply" in retry and "Call rewind_turn(to, keep_reply, summary)" in retry
     assert shape(engine.session.messages()) == ["U", "A:rewind", "T:rewind", "A"]
     assert last_reply(engine).content == "Done."
+
+
+def test_reflection_without_a_point_gets_one_more_go(tmp_path: Path) -> None:
+    """The music chat: summary and keep_reply, but no to; it meant drop_work."""
+    engine, provider = reflecting(
+        tmp_path,
+        [
+            says(call("bash", command="true")),
+            says(text="Done."),
+            says(call("rewind_turn", keep_reply=True, summary="Did it.")),
+            says(call("rewind_turn", to="drop_work", summary="Did it.", keep_reply=True)),
+        ],
+    )
+    turn_then_settle(engine)
+    assert "to" in tool_text(provider.requests[-1].messages[-1])
+    assert shape(engine.session.messages()) == ["U", "A:rewind", "T:rewind", "A"]
+
+
+def test_reflection_answered_with_the_mid_turn_tool_gets_one_more_go(tmp_path: Path) -> None:
+    engine, provider = reflecting(
+        tmp_path,
+        [
+            says(call("bash", command="true")),
+            says(text="Done."),
+            says(call("rewind", to="drop_work", summary="Did it.")),
+            says(call("rewind_turn", to="drop_work", summary="Did it.", keep_reply=False)),
+        ],
+    )
+    turn_then_settle(engine)
+    assert "rewind is for mid-turn" in tool_text(provider.requests[-1].messages[-1])
+    assert shape(engine.session.messages()) == ["U", "A"]
+    assert last_reply(engine).content.startswith("Did it.")
+
+
+def test_reflection_with_a_bad_point_gets_one_more_go(tmp_path: Path) -> None:
+    engine, provider = reflecting(
+        tmp_path,
+        [
+            says(call("bash", command="true")),
+            says(text="Done."),
+            says(call("rewind_turn", to="nope", summary="Did it.", keep_reply=True)),
+            says(call("rewind_turn", to="drop_work", summary="Did it.", keep_reply=True)),
+        ],
+    )
+    turn_then_settle(engine)
+    assert "not a rewind point" in tool_text(provider.requests[-1].messages[-1])
+    assert shape(engine.session.messages()) == ["U", "A:rewind", "T:rewind", "A"]
 
 
 def test_reflection_without_keep_reply_twice_is_declined(tmp_path: Path) -> None:
@@ -322,12 +376,24 @@ def test_reflection_without_keep_reply_twice_is_declined(tmp_path: Path) -> None
         [
             says(call("bash", command="true")),
             says(text="Done."),
-            says(call("rewind", to="drop_work", summary="Did it.")),
-            says(call("rewind", to="drop_work", summary="Did it.")),
+            says(call("rewind_turn", to="drop_work", summary="Did it.")),
+            says(call("rewind_turn", to="drop_work", summary="Did it.")),
         ],
     )
     before = turn_then_settle(engine)
     assert [e.id for e in engine.session.view] == before
+
+
+def test_the_check_lists_points_for_rewind_turn(tmp_path: Path) -> None:
+    engine, provider = reflecting(
+        tmp_path, [says(call("bash", command="true")), says(text="Done."), says(text="no")]
+    )
+    turn_then_settle(engine)
+    question = provider.requests[-1].messages[-1]
+    assert isinstance(question, UserMessage)
+    text = joined_text(question.content)
+    assert "rewind_turn(to=ID, keep_reply=..., summary=...) keeps the point" in text
+    assert "bash(true)" in text
 
 
 def test_keep_reply_drops_only_the_thinking_of_a_tool_less_turn(tmp_path: Path) -> None:
@@ -335,7 +401,9 @@ def test_keep_reply_drops_only_the_thinking_of_a_tool_less_turn(tmp_path: Path) 
         tmp_path,
         [
             AssistantMessage(content="```\n( o )( o )\n```", reasoning="drafting " * 300),
-            says(call("rewind", to="drop_work", summary="Drew the art above.", keep_reply=True)),
+            says(
+                call("rewind_turn", to="drop_work", summary="Drew the art above.", keep_reply=True)
+            ),
         ],
     )
     turn_then_settle(engine, "draw something")
@@ -353,7 +421,7 @@ def test_check_that_thinks_past_the_cap_is_cut_off_and_made_to_answer(tmp_path: 
             says(call("bash", command="true")),
             says(text="Done."),
             AssistantMessage(content="", reasoning="hmm " * 400),  # ~400 tokens: over the cap
-            says(call("rewind", to="drop_work", summary="Did it.", keep_reply=True)),
+            says(call("rewind_turn", to="drop_work", summary="Did it.", keep_reply=True)),
         ],
         reflect_thinking_cap=100,
     )
@@ -387,7 +455,9 @@ def test_the_cap_does_not_count_the_answer(tmp_path: Path) -> None:
             AssistantMessage(
                 content="long answer " * 300,
                 reasoning="short",
-                tool_calls=(call("rewind", to="drop_work", summary="Did it.", keep_reply=False),),
+                tool_calls=(
+                    call("rewind_turn", to="drop_work", summary="Did it.", keep_reply=False),
+                ),
             ),
         ],
         reflect_thinking_cap=100,

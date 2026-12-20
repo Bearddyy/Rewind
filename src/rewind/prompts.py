@@ -19,8 +19,9 @@ _TOOLS = """\
 - bash runs shell commands. read, edit and write work on files; edit replaces exact text \
 that must match the file once, so read a file before editing it if you are not sure of its \
 exact contents. python is a persistent interpreter for calculations, data and scripts. \
-agent hands a self-contained task to a sub-agent with a fresh context; with wait=false it \
-runs in the background and its result comes to you when it ends. agents lists, waits for, \
+agent offloads a self-contained task to a sub-agent. It doesn't get your context, only the \
+prompt you write, so put everything it needs there. With wait=false it runs in the \
+background and its result comes to you when it ends. agents lists, waits for, \
 messages, interrupts, pauses or kills your sub-agents.
 """
 
@@ -39,17 +40,18 @@ results, replies, user messages. Your summary takes its place. Nothing else surv
 facts you will need, what the user still wants. If you were asked to do or answer \
 something, restate the answer. Keep exact text only where it matters. Your tool calls are \
 listed for you, not their results, so don't repeat them.
-- Before replying, ask: can I say what this work produced in a line or two? If so, rewind \
-past it (drop_work), unless you need exact text from it. Same for finished detours and dead \
-ends.
+- Before replying, ask: can I say what this work produced in a line or two? If so, call \
+rewind(to="drop_work", summary=...) past it, unless you need exact text from it. Same for \
+finished detours and dead ends.
 - Output you only needed to check: rewind(to="trim_last", summary="ok") with your next call.
-- User asks to go back, undo or forget: rewind() lists points, then rewind(to=ID, \
-summary=...). The point stays; to drop it too, pick the one above. Going back to a reply: \
-pick that reply. It stays as is and your summary follows it as a short note, so don't \
-repeat what it shows.
+- rewind_points() lists the points with the context each frees; use it whenever you are \
+unsure what to rewind. User asks to go back, undo or forget: rewind_points(), then \
+rewind(to=ID, summary=...). The point stays; to drop it too, pick the one above. Going \
+back to a reply: pick that reply. It stays as is and your summary follows it as a short \
+note, so don't repeat what it shows.
 - The user sees the same conversation, with rewound parts collapsed.
-- Rewinding past the user's latest message, or then="stop", ends your turn. The summary is \
-your reply.
+- Rewinding past the user's latest message ends your turn. The summary is your reply.
+- When your turn ends the engine may ask whether to rewind it; answer with rewind_turn.
 - Files, packages and processes are untouched.
 """
 
@@ -66,22 +68,23 @@ REFLECT = """\
 Everything after the point goes. keep_reply is required: true keeps your reply's text as \
 sent, after the summary (its thinking goes); false and the summary replaces it. If you were \
 asked to do or answer something, restate the answer in the summary.
-To rewind: call rewind with a point below (or drop_work), keep_reply and a terse summary. \
+To rewind: call rewind_turn(to, keep_reply, summary) with a point below (or drop_work). \
 To keep it all: answer "no".
 
 {points}
 """
 
 REFLECT_CUTOFF = (
-    "[Thinking limit reached. Answer now: call rewind with to, keep_reply and summary, or say no.]"
+    "[Thinking limit reached. Answer now: call rewind_turn(to, keep_reply, summary), or say no.]"
 )
 """Appended to the check's thinking when it is cut off at ``reflect_thinking_cap``."""
 
-REFLECT_KEEP_REPLY = (
-    "keep_reply is required here: true keeps your reply's text after the summary, false "
-    "replaces it. Call rewind again with it, or say no."
+REFLECT_RETRY = (
+    "{error}\nCall rewind_turn(to, keep_reply, summary) with all three: to is a point listed "
+    "above or drop_work; keep_reply true keeps your reply's text after the summary, false "
+    "replaces it. Or say no."
 )
-"""Sent back once when the check's rewind call leaves keep_reply out."""
+"""Sent back once when the check's rewind call can't be used (a missing argument, a bad point)."""
 
 STEP_CUTOFF = "[Thinking limit reached. Answer now: make your tool call, or reply.]"
 """Appended to thinking cut off at ``step_thinking_cap`` (the review uses this)."""
@@ -108,6 +111,23 @@ _REVIEW_TAIL = '\nNothing worth saving: answer "nothing".'
 MEMORY_REVIEW = _REVIEW_HEAD + _MEMORY_REVIEW_BODY + _REVIEW_TAIL
 SKILL_REVIEW = _REVIEW_HEAD + SKILL_REVIEW_BODY + _REVIEW_TAIL
 BOTH_REVIEW = _REVIEW_HEAD + _MEMORY_REVIEW_BODY + "\n\n" + SKILL_REVIEW_BODY + _REVIEW_TAIL
+
+SUB_REWIND = """\
+# Rewind
+Your context is the conversation; rewind edits it, and you run it. Keep it small: a short \
+context keeps you fast and accurate.
+- rewind(to, summary) keeps the point you pick and removes everything after it: thinking, \
+tool calls and results. Your summary takes its place and is all you keep. rewind_points() \
+lists the points with the context each frees.
+- The summary is terse: results, facts you will need, what is left to do. Your tool calls \
+are listed for you, not their results.
+- Long output you have what you need from: rewind(to="trim_last", summary="<what you need>") \
+with your next call. Finished detours, dead ends and failed attempts: call rewind() past \
+them once you are through.
+- Your task is the user's latest message: drop_work removes everything after it.
+- Files, packages and processes are untouched.
+"""
+"""Put before a sub-agent's prompt when it has the rewind tool."""
 
 SUB_AGENT = """\
 You are a sub-agent of Rewind., working on the user's Linux machine for another agent.

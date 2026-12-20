@@ -11,7 +11,10 @@ from rewind.tools.base import Tool, ToolContext, ToolParams, ToolResult
 
 
 class AgentParams(ToolParams):
-    prompt: str = Field(description="Complete task for the sub-agent; it sees nothing else.")
+    prompt: str = Field(
+        description="The complete task. The sub-agent doesn't get your context or the "
+        "conversation, only this: include the paths, findings so far and what to return."
+    )
     wait: bool = Field(
         default=True,
         description="false: run in the background and carry on; its result comes to you "
@@ -28,8 +31,10 @@ class AgentParams(ToolParams):
 class Agent(Tool[AgentParams]):
     name = "agent"
     description = (
-        "Start a sub-agent with a fresh context on a self-contained task. It returns its "
-        "final answer; you don't see its work. Several agent calls in one step run at once."
+        "Offload a self-contained task to a sub-agent. It starts with a fresh context and "
+        "doesn't get yours, so the prompt must carry everything it needs. It returns only its "
+        "final answer; its work stays out of your context. Several agent calls in one step "
+        "run at once."
     )
     concurrent = True
 

@@ -36,7 +36,9 @@ def test_end_of_turn_rewind_folds_the_turn_and_the_engine_exchange(tmp_path: Pat
         [
             says(call("bash", command="seq 48")),
             says(text="There are 48."),
-            says(call("rewind", to="drop_work", summary="The answer is 48.", keep_reply=False)),
+            says(
+                call("rewind_turn", to="drop_work", summary="The answer is 48.", keep_reply=False)
+            ),
         ],
         reflect=True,
     )
@@ -90,7 +92,8 @@ def test_a_later_rewind_swallows_an_earlier_fold(tmp_path: Path) -> None:
             says(call("bash", command="echo one")),
             says(call("rewind", to="drop_last", summary="one ran")),
             says(call("bash", command="echo two")),
-            says(call("rewind", to="drop_work", summary="Both ran.", then="stop")),
+            says(call("rewind", to="drop_work", summary="Both ran.")),
+            says(text="done"),
         ],
     )
     settle(engine, "go")
@@ -119,7 +122,8 @@ def test_timeline_survives_reload(tmp_path: Path) -> None:
         tmp_path,
         [
             says(call("bash", command="true")),
-            says(call("rewind", to="drop_work", summary="Done.", then="stop")),
+            says(call("rewind", to="drop_work", summary="Done.")),
+            says(text="done"),
         ],
     )
     path = tmp_path / "s.jsonl"

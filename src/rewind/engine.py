@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -61,10 +62,10 @@ from rewind.tools.base import (
 
 INVALID_TAG = "invalid"
 TRIM_HINT = '\n[rewind] Not needed? rewind(to="trim_last", summary="ok") with your next call.'
-ERROR_HINT = "\n[rewind] If fixing this turns into a detour, rewind past it once it works."
+ERROR_HINT = "\n[rewind] If fixing this turns into a detour, call rewind() past it once it works."
 WORK_HINT = (
     "\n[rewind] ~{size} tokens of work since the user's message or your last rewind. If some "
-    "of it is done and fits in a line, rewind past it."
+    "of it is done and fits in a line, call rewind() past it."
 )
 NUDGE = "\n[rewind] {context} context ({size} this turn). Consider rewinding."
 REVIEW_TOOLS = frozenset({"memory", "skill_view", "skill_manage"})
@@ -341,6 +342,8 @@ class Engine:
         template = self.config.system_prompt or (
             prompts.SUB_AGENT if self.config.depth else prompts.MAIN
         )
+        if self.config.depth and self.tools.get("rewind"):
+            template = prompts.SUB_REWIND + "\n" + template  # before the agent's own prompt
         rendered = prompts.render(template, self.config.cwd)
         return f"{rendered}\n{self.learned}" if self.learned else rendered
 
@@ -498,7 +501,7 @@ class Engine:
         child = Engine(
             replace(self.config, model=profile, system_prompt=system, depth=self.config.depth + 1),
             session=session,
-            tools=ToolSet.from_registry(names),
+            tools=ToolSet.from_registry(names, exclude=("rewind_turn",)),  # it has no check
             provider_factory=self._provider_factory,
             pool=self.agents,
         )
@@ -624,7 +627,7 @@ class Engine:
                 await task
 
     def _start_reflection(self, user_id: str, reply_id: str) -> None:
-        if self.config.reflect and self.config.depth == 0 and self.tools.get("rewind"):
+        if self.config.reflect and self.config.depth == 0 and self.tools.get("rewind_turn"):
             self._reflection = asyncio.create_task(self._reflect(user_id, reply_id))
 
     # -- background memory/skills review ---------------------------------------------
@@ -735,7 +738,7 @@ class Engine:
         turn = view[start + 1 : end + 1]  # everything after the user's message, reply included
         if sum(self._reflect_size(e.message) for e in turn) < self.config.reflect_min_tokens:
             return
-        points = rewind_tool.menu(view, end + 1, rewind_tool.MENU_LIMIT)
+        points = rewind_tool.menu(view, end + 1, rewind_tool.MENU_LIMIT, how=rewind_tool.TURN_HOW)
         question = session.append(
             UserMessage.of(prompts.REFLECT.format(points=points)), tags=(REFLECTION_TAG,)
         )
@@ -746,22 +749,29 @@ class Engine:
             answer = session.append(
                 completion.message, usage=completion.usage, tags=(REFLECTION_TAG,)
             )
-            if missing := self._missing_keep_reply(completion.message):
-                # Only the check takes keep_reply, so forgetting it is easy: one more go.
-                session.append(
-                    ToolMessage(
-                        tool_call_id=missing.id,
-                        name=missing.name,
-                        content=(TextPart(text=prompts.REFLECT_KEEP_REPLY),),
-                        is_error=True,
-                    ),
-                    tags=(REFLECTION_TAG,),
-                )
+            parsed = self._parse_check(answer, reply_id)
+            if isinstance(parsed, str):
+                # Its call has a fixed shape that is easy to get slightly wrong: one more go.
+                message = answer.message
+                assert isinstance(message, AssistantMessage)
+                for call in message.tool_calls:
+                    session.append(
+                        ToolMessage(
+                            tool_call_id=call.id,
+                            name=call.name,
+                            content=(TextPart(text=prompts.REFLECT_RETRY.format(error=parsed)),),
+                            is_error=True,
+                        ),
+                        tags=(REFLECTION_TAG,),
+                    )
                 completion = await self._reflection_answer()
                 answer = session.append(
                     completion.message, usage=completion.usage, tags=(REFLECTION_TAG,)
                 )
-            if await self._apply_reflection(answer, reply_id):
+                parsed = self._parse_check(answer, reply_id)
+            if isinstance(parsed, tuple) and await self._apply_reflection(
+                answer, reply_id, *parsed
+            ):
                 outcome = "applied"
         except asyncio.CancelledError:
             outcome = "cancelled"
@@ -836,20 +846,43 @@ class Engine:
         )
         return replace(forced, message=message)
 
-    def _missing_keep_reply(self, message: AssistantMessage) -> ToolCall | None:
-        """The check's rewind call, if it is otherwise usable but lacks keep_reply."""
-        tool = self.tools.get("rewind")
-        if tool is None or len(message.tool_calls) != 1:
+    def _parse_check(
+        self, answer: MessageEntry, reply_id: str
+    ) -> tuple[rewind_tool.RewindTurnParams, int] | str | None:
+        """The check's rewind_turn call and the view index it cuts from.
+
+        None: no rewind (a plain answer, or some other tool). A string: a rewind
+        attempt that can't be used, and why, so the model can have one more go.
+        """
+        message = answer.message
+        assert isinstance(message, AssistantMessage)
+        tool = self.tools.get("rewind_turn")
+        calls = message.tool_calls
+        if tool is None or not calls:
             return None
-        call = message.tool_calls[0]
-        if call.name != "rewind":
+        names = {c.name for c in calls}
+        if not names & rewind_tool.REWIND_TOOLS:
             return None
+        call, *others = calls
+        if others:
+            return "Call rewind_turn alone."
+        if call.name != "rewind_turn":
+            return f"{call.name} is for mid-turn. The points are listed above."
         try:
             args = tool.parse(call.arguments)
-        except ToolArgumentError:
-            return None
-        assert isinstance(args, rewind_tool.RewindParams)
-        return call if args.keep_reply is None else None
+        except ToolArgumentError as exc:
+            return str(exc)
+        assert isinstance(args, rewind_tool.RewindTurnParams)
+        to = args.to.strip()
+        if not args.summary.strip():
+            return "summary is required (it is your memory of what is removed)."
+        if to in ("trim_last", "drop_last", "list", "list_all"):
+            return f"to={to!r} doesn't work here: pick a point listed above, or drop_work."
+        turn_end = self.session.index(reply_id) + 1  # the question sits here
+        cut = rewind_tool.resolve_target(to, self.session.view, turn_end)
+        if isinstance(cut, str):
+            return cut
+        return args, cut
 
     def _reflect_size(self, message: Message) -> int:
         size = estimate_tokens(message)
@@ -857,27 +890,23 @@ class Engine:
             size -= len(message.reasoning or "") // 4
         return size
 
-    async def _apply_reflection(self, answer: MessageEntry, reply_id: str) -> bool:
+    async def _apply_reflection(
+        self,
+        answer: MessageEntry,
+        reply_id: str,
+        args: rewind_tool.RewindTurnParams,
+        cut: int,
+    ) -> bool:
         message = answer.message
         assert isinstance(message, AssistantMessage)
-        tool = self.tools.get("rewind")
-        if tool is None or len(message.tool_calls) != 1 or message.tool_calls[0].name != "rewind":
-            return False
-        call = message.tool_calls[0]
-        try:
-            args = tool.parse(call.arguments)
-        except ToolArgumentError:
-            return False
-        assert isinstance(args, rewind_tool.RewindParams)
-        to, summary = (args.to or "").strip(), (args.summary or "").strip()
-        if not summary or to in ("", "list_all", "trim_last") or args.keep_reply is None:
-            return False
+        to, summary = args.to.strip(), args.summary.strip()
+        # Kept in history as a plain rewind, like one made mid-turn.
+        call = ToolCall(
+            id=message.tool_calls[0].id, name="rewind", arguments=json.dumps({"to": to})
+        )
         view = self.session.view
         reply_index = self.session.index(reply_id)
         turn_end = reply_index + 1  # the question sits here
-        cut = rewind_tool.resolve_target(to, view, turn_end)
-        if isinstance(cut, str) or cut >= turn_end:
-            return False
         log = self.session.entries
         if args.keep_reply:
             # The reply's text stays as sent; its thinking goes with the rest.
@@ -1041,7 +1070,11 @@ class Engine:
         another ``work_hint_tokens`` (or, with ``rewind_nudge``, a size line).
         """
         config = self.config
-        if self.tools.get("rewind") is None or item.call.name == "rewind" or item.error:
+        if (
+            self.tools.get("rewind") is None
+            or item.call.name in rewind_tool.REWIND_TOOLS
+            or item.error
+        ):
             return result.content
         hint = ""
         text = joined_text(result.content)

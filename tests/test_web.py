@@ -133,7 +133,8 @@ def test_rewinds_arrive_as_folds(tmp_path: Path) -> None:
     provider = FakeProvider(
         [
             says(call("bash", command="echo hi")),
-            says(call("rewind", to="drop_work", summary="Said hi.", then="stop")),
+            says(call("rewind", to="drop_work", summary="Said hi.")),
+            says(text="hi"),
         ]
     )
     manager = ChatManager(config(tmp_path, provider))
@@ -160,5 +161,6 @@ def test_rewinds_arrive_as_folds(tmp_path: Path) -> None:
     )
     items = snapshot["items"]
     assert isinstance(items, list)
-    assert [i["type"] for i in items] == ["message", "fold", "message"]
+    # the user's message, the fold, the short rewind call, its note, the reply
+    assert [i["type"] for i in items] == ["message", "fold", "message", "message", "message"]
     assert snapshot["saved"] == cut["saved"]

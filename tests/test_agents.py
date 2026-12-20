@@ -52,7 +52,7 @@ def _task(messages: Sequence[Message]) -> str:
     return joined_text(first.content)
 
 
-def engine_for(tmp_path: Path, router: Router) -> Engine:
+def engine_for(tmp_path: Path, router: Router, tools: Sequence[str] = TOOLS) -> Engine:
     def factory(_: ModelProfile) -> Provider:
         return router
 
@@ -66,7 +66,7 @@ def engine_for(tmp_path: Path, router: Router) -> Engine:
             skills="off",
         ),
         session=Session(),
-        tools=ToolSet.from_registry(TOOLS),
+        tools=ToolSet.from_registry(tools),
         provider_factory=factory,
     )
 
@@ -336,5 +336,26 @@ def test_web_stop_wakes_main_with_the_users_stop(tmp_path: Path) -> None:
         )
         assert chat.snapshot()["agents"] == []
         await manager.close_all()
+
+    asyncio.run(go())
+
+
+def test_sub_agents_get_the_rewind_brief_but_not_the_check(tmp_path: Path) -> None:
+    from rewind import prompts
+
+    router = Router({"child task": [says(text="done")]})
+    engine = engine_for(tmp_path, router, (*TOOLS, "rewind"))
+    assert engine.tools.get("rewind_turn") is not None  # rewind brings its helpers
+
+    async def go() -> None:
+        agent = engine.start_agent("child task", background=True)
+        child = agent.engine
+        assert child.tools.get("rewind") is not None
+        assert child.tools.get("rewind_points") is not None
+        assert child.tools.get("rewind_turn") is None
+        assert child.system_prompt.startswith(prompts.SUB_REWIND.split("\n")[0])
+        assert "You are a sub-agent of Rewind." in child.system_prompt
+        await engine.agents.wait([agent])
+        await engine.aclose()
 
     asyncio.run(go())
