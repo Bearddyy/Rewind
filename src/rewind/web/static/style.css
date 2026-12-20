@@ -380,7 +380,8 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
   #sidebar {
     position: fixed; inset: 0 auto 0 0;
     transform: translateX(-102%);
-    transition: transform 0.18s steps(4);
+    transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+    will-change: transform;
     box-shadow: 8px 0 0 #000;
     padding-top: calc(18px + env(safe-area-inset-top));
   }
