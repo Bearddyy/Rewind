@@ -32,6 +32,10 @@
         <h1 id="title" title="Rename">Rewind.</h1>
         <div id="cwd"></div>
       </div>
+      <div id="modes" hidden>
+        <button id="mode-memory" class="mode" data-key="memory" type="button"></button>
+        <button id="mode-skills" class="mode" data-key="skills" type="button"></button>
+      </div>
       <div id="saved" class="glitch" title="Tokens rewinds have taken out of this chat's context" hidden></div>
       <button id="archive" class="icon-btn" aria-label="Archive chat" title="Archive chat">⌫</button>
       <button id="delete" class="icon-btn danger" aria-label="Delete chat" title="Delete chat for good">✕</button>
@@ -44,6 +48,7 @@
       </div>
     </section>
     <div id="status" hidden></div>
+    <div id="toasts" aria-live="polite"></div>
     <form id="composer" autocomplete="off">
       <div id="attachments"></div>
       <div class="row">

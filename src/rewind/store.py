@@ -18,6 +18,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from rewind.learning import Mode
 from rewind.messages import new_id
 from rewind.session import Session
 
@@ -28,6 +29,8 @@ class SessionInfo(BaseModel):
     cwd: str
     created: str
     updated: str
+    memory: Mode = "learn"
+    skills: Mode = "learn"
 
 
 class SessionLocked(RuntimeError):
@@ -49,11 +52,19 @@ class SessionStore:
     def _meta_path(self, session_id: str) -> Path:
         return self.root / f"{session_id}.meta.json"
 
-    def create(self, cwd: Path, title: str = "") -> SessionInfo:
+    def create(
+        self, cwd: Path, title: str = "", *, memory: Mode = "learn", skills: Mode = "learn"
+    ) -> SessionInfo:
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         now = _now()
         info = SessionInfo(
-            id=f"{stamp}-{new_id()}", title=title, cwd=str(cwd), created=now, updated=now
+            id=f"{stamp}-{new_id()}",
+            title=title,
+            cwd=str(cwd),
+            created=now,
+            updated=now,
+            memory=memory,
+            skills=skills,
         )
         self.save(info)
         return info

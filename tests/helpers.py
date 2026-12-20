@@ -67,7 +67,12 @@ def make_engine(
     def factory(_: ModelProfile) -> Provider:
         return provider
 
-    defaults: dict[str, Any] = {"reflect": reflect, "reflect_min_tokens": 0}
+    defaults: dict[str, Any] = {
+        "reflect": reflect,
+        "reflect_min_tokens": 0,
+        "memory": "off",
+        "skills": "off",
+    }
     engine = Engine(
         EngineConfig(
             model=ModelProfile("main", "http://unused", "fake"),

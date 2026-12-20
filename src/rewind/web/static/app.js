@@ -18,6 +18,7 @@ const state = {
   activeTool: null,
   live: null, // reply being streamed: {content, reasoning, tools: []}
   reflecting: false, // the engine is asking whether to rewind the last turn
+  reviewing: false, // a background memory/skills review is running
   source: null,
   pending: [], // images waiting to be sent: {media_type, data, url}
   defaultCwd: "",
@@ -208,6 +209,60 @@ function renderHeader() {
   const text = `⟲ ${tokens(Math.max(0, state.saved))} saved`;
   saved.textContent = text;
   saved.dataset.text = text;
+  renderModes();
+}
+
+// Memory and skills: each chat has a mode per feature; clicking cycles it.
+const MODES = ["learn", "use", "off"];
+const MODE_BARS = { learn: "▓▓", use: "▒", off: "░" };
+const MODE_HELP = {
+  learn: "in the prompt, and updated as it learns",
+  use: "in the prompt, read only",
+  off: "not used",
+};
+const MODE_NAMES = { memory: ["memory", "MEM"], skills: ["skills", "SKL"] };
+
+function lastModes() {
+  return {
+    memory: localStorage.getItem("rewind.memory") || "learn",
+    skills: localStorage.getItem("rewind.skills") || "learn",
+  };
+}
+
+function renderModes() {
+  $("#modes").hidden = !state.current || !state.info;
+  if (!state.info) return;
+  for (const key of ["memory", "skills"]) {
+    const mode = state.info[key] || "learn";
+    const [name, short] = MODE_NAMES[key];
+    const button = $(`#mode-${key}`);
+    button.className = `mode ${mode}`;
+    button.dataset.short = `${short} ${mode}`;
+    button.title = `${name}: ${mode} (${MODE_HELP[mode]}). Click to change.`;
+    button.replaceChildren(
+      el("span", { class: "name", text: `${name} ${mode}` }),
+      el("span", { class: "bars", text: MODE_BARS[mode] }),
+    );
+  }
+}
+
+async function cycleMode(key) {
+  if (!state.current || !state.info) return;
+  const mode = MODES[(MODES.indexOf(state.info[key] || "learn") + 1) % MODES.length];
+  state.info = { ...state.info, [key]: mode };
+  localStorage.setItem(`rewind.${key}`, mode);
+  renderModes();
+  try {
+    await api("PATCH", `/api/sessions/${state.current}`, { [key]: mode });
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
+function toast(text) {
+  const node = el("div", { class: "toast", text });
+  $("#toasts").append(node);
+  setTimeout(() => node.remove(), 6000);
 }
 
 // The engine asking, in the background, whether to rewind the last turn.
@@ -227,6 +282,7 @@ function spinner() {
 
 function renderStatus() {
   const status = $("#status");
+  if (!(state.reflecting || state.reviewing) || state.running) delete status.dataset.kind;
   if (state.running) {
     const tool = state.activeTool ? `${state.activeTool.name} ${shortArgs(parseArgs(state.activeTool.arguments))}` : "thinking";
     status.className = "";
@@ -234,8 +290,16 @@ function renderStatus() {
     status.hidden = false;
   } else if (state.reflecting) {
     status.className = "reflecting";
-    if (!status.querySelector(".spin")) {
+    if (status.dataset.kind !== "reflecting") {
+      status.dataset.kind = "reflecting";
       status.replaceChildren(spinner(), " ⟲ rewind. is reviewing the last turn in the background");
+    }
+    status.hidden = false;
+  } else if (state.reviewing) {
+    status.className = "reflecting";
+    if (status.dataset.kind !== "reviewing") {
+      status.dataset.kind = "reviewing";
+      status.replaceChildren(spinner(), " ◆ updating memory/skills in the background");
     }
     status.hidden = false;
   } else if (state.error) {
@@ -470,6 +534,7 @@ function openSession(id) {
   state.freshFold = null;
   state.openFolds = new Set();
   state.reflecting = false;
+  state.reviewing = false;
   state.info = state.sessions.find((s) => s.id === id) || null;
   state.running = false;
   state.error = null;
@@ -507,6 +572,7 @@ function handle(event) {
       state.items = event.items;
       state.saved = event.saved;
       state.reflecting = event.reflecting;
+      state.reviewing = event.reviewing;
       state.info = event.info;
       state.running = event.running;
       state.error = event.error;
@@ -543,6 +609,14 @@ function handle(event) {
       state.reflecting = event.state === "started";
       renderStatus();
       break;
+    case "review":
+      state.reviewing = event.state === "started";
+      if (event.state === "failed") toast("◆ memory/skills review failed");
+      renderStatus();
+      break;
+    case "learned":
+      toast(`◆ ${event.text}`);
+      break;
     case "turn":
     case "info":
       if (event.info) {
@@ -570,7 +644,7 @@ async function newChat() {
   const cwd = prompt("Working folder for this chat", state.defaultCwd);
   if (cwd === null) return;
   try {
-    const info = await api("POST", "/api/sessions", { cwd: cwd.trim() || null });
+    const info = await api("POST", "/api/sessions", { cwd: cwd.trim() || null, ...lastModes() });
     state.sessions.unshift(info);
     openSession(info.id);
     $("#input").focus();
@@ -616,7 +690,7 @@ async function send(event) {
   const text = input.value;
   if (state.running || (!text.trim() && !state.pending.length)) return;
   if (!state.current) {
-    const info = await api("POST", "/api/sessions", {});
+    const info = await api("POST", "/api/sessions", lastModes());
     state.sessions.unshift(info);
     openSession(info.id);
   }
@@ -706,6 +780,9 @@ $(".brand .logo").addEventListener("click", () => openSession(null)); // back to
 $("#title").addEventListener("click", renameChat);
 $("#archive").addEventListener("click", archiveChat);
 $("#delete").addEventListener("click", deleteChat);
+for (const button of document.querySelectorAll("#modes .mode")) {
+  button.addEventListener("click", () => cycleMode(button.dataset.key));
+}
 $("#menu").addEventListener("click", () => document.getElementById("app").classList.toggle("drawer"));
 $("#file").addEventListener("change", (event) => {
   addFiles(event.target.files);

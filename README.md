@@ -79,6 +79,27 @@ Cuts made by the agent, with the `rewind` tool:
   Python cells in the removed part become one combined `python` call, since the
   interpreter keeps their state. Rewinds never undo files, packages or processes.
 
+## Memory and skills
+
+Rewind. keeps notes and procedures per machine, in its data folder
+(`~/.local/share/rewind`):
+
+- `memory/{user,feedback,environment}.md`, plus `memory/projects/<folder>.md`
+  for each working folder. Short bulleted entries, capped per file.
+- `skills/<name>/SKILL.md` (name and description in front matter), with
+  optional `references/`, `templates/` and `scripts/`.
+
+Each chat has a mode for each: **learn** (in the system prompt, plus the
+`memory` / `skill_manage` tools and a background review), **use** (in the
+prompt, read only) or **off**. Toggle them at the top of the web app, with
+`--memory` / `--skills` or `/memory` / `/skills` in the CLI.
+
+The system prompt holds a snapshot taken when the chat opens, so saving
+mid-chat doesn't break the prompt cache. Every 10 user messages (memory) or 15
+tool calls (skills), a review forks the chat in the background, with the same
+prompt and tool schema (so the cache holds) but only the memory and skill tools
+allowed, and saves what's worth keeping. Nothing waits for it.
+
 ## Tools
 
 Subclassing `Tool` registers a tool. Parameters are a pydantic model taken from
@@ -111,7 +132,8 @@ Plugins are loaded from `~/.config/rewind/tools/*.py`, `.rewind/tools/*.py` and
 the `rewind.tools` entry-point group.
 
 Built-ins: `bash`, `read`, `edit`, `write`, `python` (persistent notebook-style
-interpreter in its own environment), `agent` (sub-agent), `rewind`.
+interpreter in its own environment), `agent` (sub-agent), `rewind`, `memory`,
+`skill_view`, `skill_manage`.
 
 ## Development
 

@@ -22,6 +22,7 @@ from typing import Any, Literal
 from rewind import episodes, prompts
 from rewind.config import ModelProfile
 from rewind.history import REFLECTION_TAG
+from rewind.learning import MemoryStore, Mode, SkillStore
 from rewind.messages import (
     AssistantMessage,
     ContentPart,
@@ -35,7 +36,15 @@ from rewind.messages import (
     joined_text,
     new_id,
 )
-from rewind.provider import Completion, CompletionRequest, Delta, OpenAICompatible, Provider
+from rewind.provider import (
+    Completion,
+    CompletionRequest,
+    Delta,
+    DeltaListener,
+    OpenAICompatible,
+    Provider,
+    ToolSchema,
+)
 from rewind.session import MessageEntry, Session, previous_step
 from rewind.shell import ShellResult, run_shell
 from rewind.tools import rewind as rewind_tool
@@ -57,6 +66,9 @@ WORK_HINT = (
     "of it is done and fits in a line, rewind past it."
 )
 NUDGE = "\n[rewind] {context} context ({size} this turn). Consider rewinding."
+REVIEW_TOOLS = frozenset({"memory", "skill_view", "skill_manage"})
+"""What the background review may call (the others stay in its schema, for the cache)."""
+LEARNING_WRITES = frozenset({"memory", "skill_manage"})
 
 
 @dataclass(frozen=True)
@@ -84,7 +96,24 @@ class Reflection:
     state: Literal["started", "applied", "declined", "capped", "cancelled"]
 
 
-EngineEvent = ToolStarted | ToolFinished | Streaming | Reflection
+@dataclass(frozen=True)
+class Review:
+    """The background memory/skills review: started, then done or failed."""
+
+    state: Literal["started", "done", "failed"]
+    saved: tuple[str, ...] = ()
+    """One line per memory or skill change it made."""
+
+
+@dataclass(frozen=True)
+class Learned:
+    """A memory or skill change (by the model in the chat, or by a review)."""
+
+    tool: str
+    text: str
+
+
+EngineEvent = ToolStarted | ToolFinished | Streaming | Reflection | Review | Learned
 EventListener = Callable[[EngineEvent], None]
 ProviderFactory = Callable[[ModelProfile], Provider]
 
@@ -126,10 +155,26 @@ class EngineConfig:
     reflect_grace: float = 1.0
     """Seconds a new user message waits for a running reflection before cancelling it."""
     reflect_thinking_cap: int = 2000
-    """Estimated tokens of thinking the check may do before it is dropped (as declined).
+    """Estimated tokens of thinking the check (and the review) may do before it is cut off
+    and made to answer from what it has.
 
     Only thinking counts: once the answer or tool call starts, there is no limit. 0: off.
     """
+    memory: Mode = "learn"
+    """off: no memory. use: saved memory in the system prompt. learn: also the memory tool
+    and the background review."""
+    skills: Mode = "learn"
+    """off: no skills. use: listed in the system prompt, skill_view. learn: also skill_manage
+    and the background review."""
+    memory_review_turns: int = 10
+    """Review the chat for memory every this many user messages (learn mode). 0: never."""
+    skill_review_calls: int = 15
+    """Review the work for skills every this many tool calls (learn mode). 0: never."""
+    review_max_steps: int = 12
+    allowed_tools: frozenset[str] | None = None
+    """Only these tools may run (others stay in the schema). The review uses this."""
+    step_thinking_cap: int = 0
+    """Thinking cap for every request in :meth:`Engine.run` (the review uses this). 0: off."""
     params: Mapping[str, Any] = field(default_factory=dict[str, Any])
 
 
@@ -229,6 +274,12 @@ class Engine:
         self._episode: episodes.Episode | None = None
         self._children: list[Engine] = []
         self._reflection: asyncio.Task[None] | None = None
+        self._review: asyncio.Task[None] | None = None
+        self._turns_unreviewed = 0
+        self._calls_unreviewed = 0
+        self.learned = self._read_learned()
+        """Memory and skills as of engine start (or the last :meth:`set_modes`), frozen so
+        the system prompt stays the same all session."""
         self.end_turn_requested = False
         self._error_hinted = False  # the failed-call hint goes out once per user message
         if self.session.path is not None:
@@ -246,7 +297,39 @@ class Engine:
         template = self.config.system_prompt or (
             prompts.SUB_AGENT if self.config.depth else prompts.MAIN
         )
-        return prompts.render(template, self.config.cwd)
+        rendered = prompts.render(template, self.config.cwd)
+        return f"{rendered}\n{self.learned}" if self.learned else rendered
+
+    def set_modes(self, *, memory: Mode | None = None, skills: Mode | None = None) -> None:
+        """Change the memory and skills modes; re-reads them into the system prompt."""
+        self.config = replace(
+            self.config,
+            memory=memory or self.config.memory,
+            skills=skills or self.config.skills,
+        )
+        self.learned = self._read_learned()
+
+    def _read_learned(self) -> str:
+        if self.config.depth:
+            return ""
+        memory = MemoryStore(self.config.home, self.config.cwd).prompt_section(self.config.memory)
+        skills = SkillStore(self.config.home).prompt_section(self.config.skills)
+        return "\n".join(s for s in (memory, skills) if s)
+
+    def hidden_tools(self) -> frozenset[str]:
+        """Tools the chat's memory and skills modes hide from the model."""
+        hidden: set[str] = set()
+        if self.config.depth or self.config.memory != "learn":
+            hidden.add("memory")
+        if self.config.depth or self.config.skills == "off":
+            hidden |= {"skill_view", "skill_manage"}
+        elif self.config.skills == "use":
+            hidden.add("skill_manage")
+        return frozenset(hidden)
+
+    def schemas(self) -> list[ToolSchema]:
+        hidden = self.hidden_tools()
+        return [s for s in self.tools.schemas() if s.name not in hidden]
 
     def resolve(self, path: str) -> Path:
         candidate = Path(path).expanduser()
@@ -261,25 +344,25 @@ class Engine:
         user_entry = self.session.append(user)
         self.end_turn_requested = False
         self._error_hinted = False
+        self._turns_unreviewed += 1
         for _ in range(self.config.max_steps):
-            completion = await self.provider.complete(
-                CompletionRequest(
-                    model=self.config.model.model,
-                    messages=[SystemMessage(content=self.system_prompt), *self.session.messages()],
-                    tools=self.tools.schemas(),
-                    params={**self.config.model.params, **self.config.params},
-                ),
+            completion = await self._complete(
+                [SystemMessage(content=self.system_prompt), *self.session.messages()],
+                cap=self.config.step_thinking_cap,
+                cutoff=prompts.STEP_CUTOFF,
                 on_delta=self._emit_delta if self.config.stream and self._listeners else None,
             )
             entry = self.session.append(completion.message, usage=completion.usage)
             if not completion.message.tool_calls:
                 await self._close_episode(tail=(entry,))
+                self._start_review()  # sees the turn as it happened, before any rewind
                 self._start_reflection(user_entry.id, entry.id)
                 return completion.message
             await self._run_step(entry)
             if self.end_turn_requested:  # e.g. a rewind that went back past this turn
                 self.end_turn_requested = False
                 await self._close_episode(tail=())
+                self._start_review()
                 last = self.session.view[-1].message if self.session.view else None
                 return last if isinstance(last, AssistantMessage) else completion.message
         await self._close_episode(tail=())
@@ -317,13 +400,13 @@ class Engine:
     # -- end-of-turn reflection ---------------------------------------------------
 
     async def settle(self) -> None:
-        """Wait for a background reflection to finish (tests and evals use this).
+        """Wait for the background reflection and review to finish (tests and evals).
 
-        Cancelling the caller cancels only the wait, not the reflection.
+        Cancelling the caller cancels only the wait, not the tasks.
         """
-        task = self._reflection
-        if task is not None:
-            await asyncio.wait({task})
+        tasks = {t for t in (self._reflection, self._review) if t is not None}
+        if tasks:
+            await asyncio.wait(tasks)
 
     @property
     def reflecting(self) -> bool:
@@ -346,6 +429,93 @@ class Engine:
     def _start_reflection(self, user_id: str, reply_id: str) -> None:
         if self.config.reflect and self.config.depth == 0 and self.tools.get("rewind"):
             self._reflection = asyncio.create_task(self._reflect(user_id, reply_id))
+
+    # -- background memory/skills review ---------------------------------------------
+
+    @property
+    def reviewing(self) -> bool:
+        return self._review is not None and not self._review.done()
+
+    def _start_review(self) -> None:
+        """Fork a review of the chat so far, if memory or skills are due one.
+
+        It runs on a copy of the context, so new messages and rewinds don't touch
+        it, and nothing waits for it. One at a time: if one is still running, the
+        due counts carry over to the next turn.
+        """
+        config = self.config
+        if config.depth or config.allowed_tools is not None or self.reviewing:
+            return
+        memory = (
+            config.memory == "learn"
+            and config.memory_review_turns > 0
+            and self._turns_unreviewed >= config.memory_review_turns
+        )
+        skills = (
+            config.skills == "learn"
+            and config.skill_review_calls > 0
+            and self._calls_unreviewed >= config.skill_review_calls
+        )
+        if not (memory or skills):
+            return
+        if memory:
+            self._turns_unreviewed = 0
+        if skills:
+            self._calls_unreviewed = 0
+        if memory and skills:
+            prompt = prompts.BOTH_REVIEW
+        else:
+            prompt = prompts.MEMORY_REVIEW if memory else prompts.SKILL_REVIEW
+        self._review = asyncio.create_task(self._run_review(list(self.session.view), prompt))
+
+    async def _run_review(self, snapshot: list[MessageEntry], prompt: str) -> None:
+        path = None
+        if self.session.path is not None:
+            path = self.data_dir / "reviews" / f"{new_id()}.jsonl"
+        config = replace(
+            self.config,
+            reflect=False,
+            allowed_tools=REVIEW_TOOLS,
+            max_steps=self.config.review_max_steps,
+            step_thinking_cap=self.config.reflect_thinking_cap,
+            collapse_failed_calls=False,
+            collapse_edit_episodes=False,
+            trim_hints=False,
+            error_hints=False,
+            work_hint_tokens=0,
+            rewind_nudge=False,
+            stream=False,
+        )
+        provider = self.provider
+        fork = Engine(
+            config,
+            session=Session.fork(snapshot, path),
+            tools=self.tools,  # shared: only memory and skill tools run, and they hold no state
+            provider_factory=lambda _: provider,
+        )
+        fork.learned = self.learned  # the same system prompt, so the prompt cache holds
+        saved: list[str] = []
+
+        def on_event(event: EngineEvent) -> None:
+            if isinstance(event, Learned):
+                saved.append(event.text)
+                self._emit(event)
+
+        fork.subscribe(on_event)
+        self._emit(Review("started"))
+        state: Literal["done", "failed"] = "failed"
+        try:
+            await fork.run(UserMessage.of(prompt))
+            state = "done"
+        except StepLimitExceeded:
+            state = "done"  # what it saved stays saved
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            state = "failed"
+        finally:
+            # not fork.aclose(): the tools and provider belong to this engine
+            self._emit(Review(state, tuple(saved)))
 
     def _emit(self, event: EngineEvent) -> None:
         for listener in self._listeners:
@@ -403,24 +573,44 @@ class Engine:
             SystemMessage(content=self.system_prompt),
             *self.session.messages(),
         ]
+        return await self._complete(
+            messages, cap=self.config.reflect_thinking_cap, cutoff=prompts.REFLECT_CUTOFF
+        )
+
+    async def _complete(
+        self,
+        messages: Sequence[Message],
+        *,
+        cap: int,
+        cutoff: str,
+        on_delta: DeltaListener | None = None,
+    ) -> Completion:
+        """One model request; if it thinks past ``cap``, cut it off and make it answer.
+
+        The cut-off thinking goes back as the start of the assistant message, with
+        ``cutoff`` telling it to answer now, so the model closes its thinking and
+        answers from what it had. A second overrun raises ThinkingCapReached.
+        """
 
         def request(extra: Sequence[Message] = ()) -> CompletionRequest:
             return CompletionRequest(
                 model=self.config.model.model,
                 messages=[*messages, *extra],
-                tools=self.tools.schemas(),  # unchanged, so the prompt cache still holds
+                tools=self.schemas(),
                 params={**self.config.model.params, **self.config.params},
             )
 
-        cap = _ThinkingCap(self.config.reflect_thinking_cap)
+        if not cap:
+            return await self.provider.complete(request(), on_delta=on_delta)
+        limit = _ThinkingCap(cap, then=on_delta)
         try:
-            return await self.provider.complete(request(), on_delta=cap)
+            return await self.provider.complete(request(), on_delta=limit)
         except ThinkingCapReached:
             pass
-        thinking = f"{cap.text}\n\n{prompts.REFLECT_CUTOFF}"
+        thinking = f"{limit.text}\n\n{cutoff}"
         prefill = AssistantMessage(content="", reasoning=thinking)
         forced = await self.provider.complete(
-            request([prefill]), on_delta=_ThinkingCap(self.config.reflect_thinking_cap)
+            request([prefill]), on_delta=_ThinkingCap(cap, then=on_delta)
         )
         message = forced.message.model_copy(
             update={"reasoning": f"{thinking}\n{forced.message.reasoning or ''}".rstrip()}
@@ -487,16 +677,26 @@ class Engine:
 
     async def aclose(self) -> None:
         await self.cancel_reflection()
+        review, self._review = self._review, None
+        if review is not None and not review.done():
+            review.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await review
         await self.tools.aclose()
         await self.provider.aclose()
 
     # -- steps ---------------------------------------------------------------
 
     def _prepare(self, call: ToolCall) -> _Prepared:
-        tool = self.tools.get(call.name)
+        hidden = self.hidden_tools()
+        tool = self.tools.get(call.name) if call.name not in hidden else None
         if tool is None:
-            names = ", ".join(self.tools.names())
+            names = ", ".join(n for n in self.tools.names() if n not in hidden)
             return _Prepared(call, None, None, f"Unknown tool {call.name!r}. Tools: {names}")
+        allowed = self.config.allowed_tools
+        if allowed is not None and call.name not in allowed:
+            names = ", ".join(sorted(allowed))
+            return _Prepared(call, tool, None, f"Not available here. Only: {names}")
         try:
             return _Prepared(call, tool, tool.parse(call.arguments), None)
         except ToolArgumentError as exc:
@@ -506,6 +706,7 @@ class Engine:
         message = entry.message
         assert isinstance(message, AssistantMessage)
         prepared = [self._prepare(call) for call in message.tool_calls]
+        self._calls_unreviewed += len(prepared)
         if self.config.collapse_edit_episodes:
             await self._track_episode(entry, prepared)
 
@@ -529,6 +730,8 @@ class Engine:
                 logged.add(item.call.id)
                 for listener in self._listeners:
                     listener(ToolFinished(item.call, tool_message))
+                if item.call.name in LEARNING_WRITES and not item.error and not result.is_error:
+                    self._emit(Learned(item.call.name, _learned_line(item.call)))
         except asyncio.CancelledError:
             for item in prepared:
                 if item.call.id not in logged:
@@ -699,8 +902,22 @@ def _human(tokens: int) -> str:
     return f"{tokens / 1000:.1f}k" if tokens >= 1000 else str(tokens)
 
 
+def _learned_line(call: ToolCall) -> str:
+    """A short line for the UI about a memory or skill change."""
+    import json
+
+    try:
+        args: dict[str, Any] = json.loads(call.arguments or "{}")
+    except ValueError:
+        return call.name
+    if call.name == "memory":
+        text = args.get("text") or args.get("old") or ""
+        return f"memory {args.get('action', '')} ({args.get('category', '')}): {text}"[:200]
+    return f"skill {args.get('action', '')}: {args.get('name', '')}"
+
+
 class ThinkingCapReached(Exception):
-    """The end-of-turn check thought for longer than ``reflect_thinking_cap``."""
+    """A request thought for longer than its thinking cap, twice."""
 
 
 class _ThinkingCap:
@@ -710,11 +927,12 @@ class _ThinkingCap:
     is counted: from the first answer text or tool call on, nothing is.
     """
 
-    def __init__(self, cap_tokens: int) -> None:
+    def __init__(self, cap_tokens: int, then: DeltaListener | None = None) -> None:
         self.cap_chars = cap_tokens * 4  # the same chars/4 estimate as elsewhere
         self.parts: list[str] = []
         self.chars = 0
         self.answering = False
+        self.then = then
 
     @property
     def text(self) -> str:
@@ -729,3 +947,5 @@ class _ThinkingCap:
             self.chars += len(delta.text)
             if self.cap_chars and self.chars > self.cap_chars:
                 raise ThinkingCapReached
+        if self.then is not None:
+            self.then(delta)

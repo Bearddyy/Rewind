@@ -28,13 +28,16 @@ from rewind.engine import (
     Engine,
     EngineConfig,
     EngineEvent,
+    Learned,
     ProviderFactory,
     Reflection,
+    Review,
     Streaming,
     ToolFinished,
     ToolStarted,
 )
 from rewind.history import Timeline
+from rewind.learning import Mode
 from rewind.messages import ImagePart, UserMessage, joined_text
 from rewind.plugins import load_plugins
 from rewind.provider import OpenAICompatible
@@ -58,10 +61,14 @@ class MessageIn(BaseModel):
 class CreateIn(BaseModel):
     cwd: str | None = None
     title: str = ""
+    memory: Mode = "learn"
+    skills: Mode = "learn"
 
 
-class RenameIn(BaseModel):
-    title: str
+class PatchIn(BaseModel):
+    title: str | None = None
+    memory: Mode | None = None
+    skills: Mode | None = None
 
 
 def _json(data: Any, status: int = 200) -> JSONResponse:
@@ -103,6 +110,7 @@ class Chat:
             "saved": self.timeline.saved,
             "running": self.running,
             "reflecting": self.engine.reflecting,
+            "reviewing": self.engine.reviewing,
             "error": self.error,
         }
 
@@ -133,6 +141,10 @@ class Chat:
                 self.broadcast({"type": "delta", "kind": delta.kind, "text": delta.text})
             case Reflection(state=state):
                 self.broadcast({"type": "reflection", "state": state})
+            case Review(state=state, saved=saved):
+                self.broadcast({"type": "review", "state": state, "saved": list(saved)})
+            case Learned(tool=tool, text=text):
+                self.broadcast({"type": "learned", "tool": tool, "text": text})
 
 
 @dataclass
@@ -165,6 +177,8 @@ class ChatManager:
                         cwd=Path(info.cwd),
                         home=self.config.settings.data_dir,
                         profiles=self.config.settings.profiles,
+                        memory=info.memory,
+                        skills=info.skills,
                     ),
                     session=session,
                     provider_factory=self.config.provider_factory,
@@ -259,23 +273,37 @@ def create_app(config: ServerConfig) -> Starlette:
         cwd = Path(body.cwd).expanduser() if body.cwd else config.default_cwd
         if not cwd.is_dir():
             return _error(f"{cwd} is not a directory", 400)
-        info = manager.store.create(cwd.resolve(), title=body.title)
+        info = manager.store.create(
+            cwd.resolve(), title=body.title, memory=body.memory, skills=body.skills
+        )
         return _json(manager.summary(info), 201)
 
-    async def rename_session(request: Request) -> Response:
+    async def patch_session(request: Request) -> Response:
+        """Rename a chat or change its memory and skills modes."""
         session_id = request.path_params["session_id"]
         try:
-            body = RenameIn.model_validate(await _body(request))
+            body = PatchIn.model_validate(await _body(request))
             info = manager.store.get(session_id)
         except ValidationError as exc:
             return _error(str(exc), 400)
         except KeyError:
             return _error("no such session", 404)
-        info = info.model_copy(update={"title": body.title.strip()[:200]})
-        manager.store.save(info)
         chat = manager.chats.get(session_id)
         if chat is not None:
+            info = chat.info  # the live copy (its "updated" may be newer)
+        update: dict[str, Any] = {}
+        if body.title is not None:
+            update["title"] = body.title.strip()[:200]
+        if body.memory is not None:
+            update["memory"] = body.memory
+        if body.skills is not None:
+            update["skills"] = body.skills
+        info = info.model_copy(update=update)
+        manager.store.save(info)
+        if chat is not None:
             chat.info = info
+            if body.memory is not None or body.skills is not None:
+                chat.engine.set_modes(memory=body.memory, skills=body.skills)
             chat.broadcast({"type": "info", "info": info.model_dump()})
         return _json(manager.summary(info))
 
@@ -373,7 +401,7 @@ def create_app(config: ServerConfig) -> Starlette:
         Route("/manifest.webmanifest", manifest),
         Route("/api/sessions", list_sessions, methods=["GET"]),
         Route("/api/sessions", create_session, methods=["POST"]),
-        Route("/api/sessions/{session_id}", rename_session, methods=["PATCH"]),
+        Route("/api/sessions/{session_id}", patch_session, methods=["PATCH"]),
         Route("/api/sessions/{session_id}", delete_session, methods=["DELETE"]),
         Route("/api/sessions/{session_id}/archive", archive_session, methods=["POST"]),
         Route("/api/sessions/{session_id}/messages", post_message, methods=["POST"]),

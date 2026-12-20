@@ -205,6 +205,39 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
 #saved.glitch::before, #saved.glitch::after { padding: 1px 6px; }
 #saved.rewinding { animation: rewind-shake 0.45s steps(6); }
 
+/* memory and skills: learn (used and updated) / use (read only) / off */
+#modes { display: flex; gap: 4px; flex: none; }
+#modes[hidden] { display: none; }
+.mode {
+  font: 13px var(--mono);
+  background: none; color: var(--fg); cursor: pointer;
+  border: 1px solid var(--fg);
+  padding: 1px 6px; white-space: nowrap;
+}
+.mode .bars { color: var(--cyan); letter-spacing: -1px; margin-left: 4px; }
+.mode.use { border-style: dashed; }
+.mode.off { color: var(--muted); border-color: var(--muted); }
+.mode.off .bars { color: var(--muted); }
+.mode:hover { color: var(--cyan); border-color: var(--cyan); }
+@media (max-width: 760px) {
+  .mode .name { display: none; }
+  .mode::before { content: attr(data-short); }
+}
+
+/* memory/skills saves, shown briefly */
+#toasts {
+  position: fixed; right: 12px; bottom: calc(96px + env(safe-area-inset-bottom));
+  display: flex; flex-direction: column; gap: 6px; align-items: flex-end;
+  pointer-events: none; z-index: 20; max-width: min(520px, calc(100vw - 24px));
+}
+.toast {
+  font: 13px var(--mono);
+  background: var(--bg); color: var(--cyan);
+  border: 1px solid var(--cyan); box-shadow: 4px 4px 0 #000;
+  padding: 4px 8px; overflow-wrap: anywhere;
+  animation: rewind-shake 0.45s steps(6);
+}
+
 /* what a rewind took out, folded where it was */
 .fold { margin: 10px auto; }
 .fold > summary {

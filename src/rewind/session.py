@@ -75,6 +75,14 @@ class Session:
         session.path = path
         return session
 
+    @classmethod
+    def fork(cls, entries: Sequence[MessageEntry], path: Path | None = None) -> Session:
+        """A session whose context starts as ``entries``; only later entries go to ``path``."""
+        session = cls(path)
+        for entry in entries:
+            session._apply(entry)
+        return session
+
     # -- reading -------------------------------------------------------------
 
     @property

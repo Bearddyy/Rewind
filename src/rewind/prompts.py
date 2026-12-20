@@ -75,6 +75,32 @@ REFLECT_CUTOFF = (
 )
 """Appended to the check's thinking when it is cut off at ``reflect_thinking_cap``."""
 
+STEP_CUTOFF = "[Thinking limit reached. Answer now: make your tool call, or reply.]"
+"""Appended to thinking cut off at ``step_thinking_cap`` (the review uses this)."""
+
+_REVIEW_HEAD = "[Rewind. engine, not the user] Background review; the user won't see this.\n"
+
+_MEMORY_REVIEW_BODY = """\
+Memory: anything above worth knowing in future sessions? Save with memory(...) only what \
+the user said or you observed, not guesses:
+- user: who they are, how they want you to work. feedback: corrections to your approach, \
+and why. environment: this machine's tools, paths, quirks. project: this folder's \
+conventions, state, decisions.
+- A one-off request isn't a preference. One fact per entry, terse. Already saved and now \
+stale or wrong: replace it, don't add a near-copy. No secrets."""
+
+SKILL_REVIEW_BODY = """\
+Skills: a skill is how to do a class of task: steps, pitfalls, and why. If a skill you used \
+was wrong or missing something, skill_view it and patch it in place. If you worked out a \
+non-obvious approach likely to come up again, create one. Not for one-off facts (memory), \
+not "tool X is broken", not workarounds for a failure that will pass."""
+
+_REVIEW_TAIL = '\nNothing worth saving: answer "nothing".'
+
+MEMORY_REVIEW = _REVIEW_HEAD + _MEMORY_REVIEW_BODY + _REVIEW_TAIL
+SKILL_REVIEW = _REVIEW_HEAD + SKILL_REVIEW_BODY + _REVIEW_TAIL
+BOTH_REVIEW = _REVIEW_HEAD + _MEMORY_REVIEW_BODY + "\n\n" + SKILL_REVIEW_BODY + _REVIEW_TAIL
+
 SUB_AGENT = """\
 You are a sub-agent of Rewind., working on the user's Linux machine for another agent.
 

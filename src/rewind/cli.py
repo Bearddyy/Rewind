@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import signal
@@ -19,12 +20,15 @@ from rewind.engine import (
     Engine,
     EngineConfig,
     EngineEvent,
+    Learned,
     Reflection,
+    Review,
     Streaming,
     ToolFinished,
     ToolStarted,
 )
 from rewind.history import Fold, Timeline
+from rewind.learning import MODES, Mode
 from rewind.messages import (
     AssistantMessage,
     ImagePart,
@@ -221,6 +225,10 @@ class Printer:
                 self.prompt.set_marker(theme.paint("░ ", theme.MUTED))
             case Reflection():
                 self.prompt.set_marker("")
+            case Learned(text=text):
+                self.prompt.above(theme.paint(f"◆ {text}", theme.CYAN))
+            case Review():
+                pass
             case Streaming(delta=delta):
                 if delta.kind == "text":
                     text = delta.text
@@ -243,6 +251,21 @@ class Printer:
                 colour = theme.ACCENT_INK if result.is_error else theme.MUTED
                 for line in preview:
                     out(theme.paint("    " + line[:160], colour))
+
+
+def parse_mode(text: str) -> Mode | None:
+    for mode in MODES:
+        if text == mode:
+            return mode
+    return None
+
+
+async def finish_review(engine: Engine) -> None:
+    """Let a running memory/skills review finish before exiting (up to two minutes)."""
+    if engine.reviewing:
+        out(theme.paint("░ finishing the memory/skills review…", theme.MUTED))
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(engine.settle(), 120)
 
 
 def bind_keys() -> None:
@@ -285,6 +308,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="continue a session: an id, an id prefix, or nothing for the latest",
     )
     parser.add_argument("--sessions", action="store_true", help="list sessions and exit")
+    for name in ("memory", "skills"):
+        parser.add_argument(
+            f"--{name}",
+            choices=MODES,
+            help=f"{name}: learn (use and update), use (read only) or off "
+            "(default: learn, or the resumed session's setting)",
+        )
     return parser
 
 
@@ -327,9 +357,13 @@ async def amain(args: argparse.Namespace) -> int:
             out(theme.paint(f"[error] {exc.args[0]}", theme.ACCENT_INK))
             return 1
         cwd: Path = (args.cwd or Path(info.cwd)).resolve()
+        modes = {k: getattr(args, k) for k in ("memory", "skills") if getattr(args, k)}
+        if modes:
+            info = info.model_copy(update=modes)
+            store.save(info)
     else:
         cwd = (args.cwd or Path.cwd()).resolve()
-        info = store.create(cwd)
+        info = store.create(cwd, memory=args.memory or "learn", skills=args.skills or "learn")
     try:
         lock = store.hold(info.id)
     except SessionLocked as exc:
@@ -361,7 +395,14 @@ async def _session_main(
         return message
 
     engine = Engine(
-        EngineConfig(model=main, cwd=cwd, home=settings.data_dir, profiles=settings.profiles),
+        EngineConfig(
+            model=main,
+            cwd=cwd,
+            home=settings.data_dir,
+            profiles=settings.profiles,
+            memory=info.memory,
+            skills=info.skills,
+        ),
         session=session,
     )
     prompt = Prompt()
@@ -371,16 +412,19 @@ async def _session_main(
     try:
         if args.prompt:
             await engine.run(titled(parse_user_input(" ".join(args.prompt), cwd)))
+            await finish_review(engine)
             return 0
         out(theme.banner())
         out(theme.paint(f"model {main.model} @ {main.base_url}", theme.MUTED))
         out(theme.paint(f"cwd {cwd}   session {info.id}", theme.MUTED))
+        out(theme.paint(f"memory {info.memory}   skills {info.skills}", theme.MUTED))
         if session.view:
             out(theme.paint(f"resumed: {len(session.view)} messages in context", theme.CYAN))
         out(
             theme.paint(
                 "@file.png attaches an image · /rewound [n] or Ctrl+O shows what a rewind removed"
-                " · /exit or Ctrl+D quits · Ctrl+C interrupts a turn",
+                " · /memory, /skills [learn|use|off] · /exit or Ctrl+D quits"
+                " · Ctrl+C interrupts a turn",
                 theme.MUTED,
             )
         )
@@ -399,16 +443,30 @@ async def _session_main(
             try:
                 line = await asyncio.to_thread(input, prompt.text())
             except EOFError:
+                await finish_review(engine)
                 return 0
             finally:
                 prompt.active = False
             if not line.strip():
                 continue
             if line.strip() in ("/exit", "/quit"):
+                await finish_review(engine)
                 return 0
             command, _, rest = line.strip().partition(" ")
             if command == "/rewound":
                 printer.expand(int(rest) if rest.strip().isdigit() else 1)
+                continue
+            if command in ("/memory", "/skills"):
+                key, wanted = command[1:], rest.strip()
+                mode = parse_mode(wanted)
+                if mode is not None:
+                    info = info.model_copy(update={key: mode})
+                    store.save(info)
+                    if key == "memory":
+                        engine.set_modes(memory=mode)
+                    else:
+                        engine.set_modes(skills=mode)
+                out(theme.paint(f"{key} {getattr(info, key)} (learn, use or off)", theme.MUTED))
                 continue
             task = asyncio.create_task(engine.run(titled(parse_user_input(line, cwd))))
             current[:] = [task]
