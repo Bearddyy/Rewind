@@ -105,3 +105,38 @@ def test_deltas_are_broadcast(tmp_path: Path) -> None:
     events = asyncio.run(go())
     text = "".join(str(e["text"]) for e in events if e["type"] == "delta")
     assert text.strip() == "streamed reply"
+
+
+def test_rewinds_arrive_as_folds(tmp_path: Path) -> None:
+    provider = FakeProvider(
+        [
+            says(call("bash", command="echo hi")),
+            says(call("rewind", to="drop_work", summary="Said hi.", then="stop")),
+        ]
+    )
+    manager = ChatManager(config(tmp_path, provider))
+
+    async def go() -> tuple[list[dict[str, object]], dict[str, object]]:
+        from rewind.messages import UserMessage
+
+        info = manager.store.create(tmp_path)
+        chat = await manager.open(info.id)
+        queue: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        chat.queues.add(queue)
+        await manager.send(chat, UserMessage.of("say hi"))
+        assert chat.task is not None
+        await chat.task
+        snapshot = chat.snapshot()
+        await manager.close_all()
+        return [queue.get_nowait() for _ in range(queue.qsize())], snapshot
+
+    events, snapshot = asyncio.run(go())
+    (cut,) = [e for e in events if e["type"] == "cut"]
+    fold = cut["fold"]
+    assert (
+        isinstance(fold, dict) and fold["type"] == "fold" and fold["reason"] == "rewind:drop_work"
+    )
+    items = snapshot["items"]
+    assert isinstance(items, list)
+    assert [i["type"] for i in items] == ["message", "fold", "message"]
+    assert snapshot["saved"] == cut["saved"]

@@ -13,27 +13,32 @@ context. The engine's own rewrites are:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from rewind import episodes, prompts
 from rewind.config import ModelProfile
+from rewind.history import REFLECTION_TAG
 from rewind.messages import (
     AssistantMessage,
     ContentPart,
+    Message,
     SystemMessage,
     TextPart,
     ToolCall,
     ToolMessage,
     UserMessage,
+    estimate_tokens,
     joined_text,
     new_id,
 )
 from rewind.provider import CompletionRequest, Delta, OpenAICompatible, Provider
 from rewind.session import MessageEntry, Session, previous_step
 from rewind.shell import ShellResult, run_shell
+from rewind.tools import rewind as rewind_tool
 from rewind.tools.base import (
     FileTouch,
     StepAction,
@@ -69,7 +74,14 @@ class Streaming:
     delta: Delta
 
 
-EngineEvent = ToolStarted | ToolFinished | Streaming
+@dataclass(frozen=True)
+class Reflection:
+    """The end-of-turn rewind check: started, then applied, declined or cancelled."""
+
+    state: Literal["started", "applied", "declined", "cancelled"]
+
+
+EngineEvent = ToolStarted | ToolFinished | Streaming | Reflection
 EventListener = Callable[[EngineEvent], None]
 ProviderFactory = Callable[[ModelProfile], Provider]
 
@@ -95,6 +107,14 @@ class EngineConfig:
     trim_hints: bool = True
     stream: bool = True
     """Stream replies when something is subscribed to the engine's events."""
+    reflect: bool = True
+    """After each turn, ask the model (in the background) whether to rewind it."""
+    reflect_min_tokens: int = 600
+    """Skip the question for turns smaller than this (estimated tokens after the user's message)."""
+    reflect_count_reasoning: bool = True
+    """Count the model's reasoning towards ``reflect_min_tokens``."""
+    reflect_grace: float = 1.0
+    """Seconds a new user message waits for a running reflection before cancelling it."""
     params: Mapping[str, Any] = field(default_factory=dict[str, Any])
 
 
@@ -155,6 +175,9 @@ class _StepContext:
     def after_step(self, action: StepAction) -> None:
         self._actions.append(action)
 
+    def end_turn(self) -> None:
+        self._engine.end_turn_requested = True
+
     async def sh(self, command: str, *, timeout: float = 120.0) -> ShellResult:
         return await run_shell(command, cwd=self.cwd, timeout=timeout)
 
@@ -190,6 +213,8 @@ class Engine:
         self._listeners: list[EventListener] = []
         self._episode: episodes.Episode | None = None
         self._children: list[Engine] = []
+        self._reflection: asyncio.Task[None] | None = None
+        self.end_turn_requested = False
         if self.session.path is not None:
             self.data_dir = self.session.path.with_suffix("")
         else:
@@ -215,8 +240,10 @@ class Engine:
         """Run one user turn to completion and return the final reply."""
         if isinstance(user, str):
             user = UserMessage.of(user)
+        await self.finish_reflection(self.config.reflect_grace)
         await self._close_episode(tail=())
-        self.session.append(user)
+        user_entry = self.session.append(user)
+        self.end_turn_requested = False
         for _ in range(self.config.max_steps):
             completion = await self.provider.complete(
                 CompletionRequest(
@@ -230,8 +257,14 @@ class Engine:
             entry = self.session.append(completion.message, usage=completion.usage)
             if not completion.message.tool_calls:
                 await self._close_episode(tail=(entry,))
+                self._start_reflection(user_entry.id, entry.id)
                 return completion.message
             await self._run_step(entry)
+            if self.end_turn_requested:  # e.g. a rewind that went back past this turn
+                self.end_turn_requested = False
+                await self._close_episode(tail=())
+                last = self.session.view[-1].message if self.session.view else None
+                return last if isinstance(last, AssistantMessage) else completion.message
         await self._close_episode(tail=())
         raise StepLimitExceeded(f"stopped after {self.config.max_steps} steps")
 
@@ -264,11 +297,126 @@ class Engine:
             await child.aclose()
         return reply.content
 
+    # -- end-of-turn reflection ---------------------------------------------------
+
+    async def settle(self) -> None:
+        """Wait for a background reflection to finish (tests and evals use this)."""
+        task = self._reflection
+        if task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    @property
+    def reflecting(self) -> bool:
+        return self._reflection is not None and not self._reflection.done()
+
+    async def finish_reflection(self, timeout: float) -> None:
+        """Give a running reflection ``timeout`` seconds to finish, then cancel it."""
+        task = self._reflection
+        if task is not None and not task.done() and timeout > 0:
+            await asyncio.wait({task}, timeout=timeout)
+        await self.cancel_reflection()
+
+    async def cancel_reflection(self) -> None:
+        task, self._reflection = self._reflection, None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    def _start_reflection(self, user_id: str, reply_id: str) -> None:
+        if self.config.reflect and self.config.depth == 0 and self.tools.get("rewind"):
+            self._reflection = asyncio.create_task(self._reflect(user_id, reply_id))
+
+    def _emit(self, event: EngineEvent) -> None:
+        for listener in self._listeners:
+            listener(event)
+
+    async def _reflect(self, user_id: str, reply_id: str) -> None:
+        """Ask whether to rewind this turn; undo the question if not.
+
+        Any turn qualifies: thinking, tool calls and the reply itself can all be
+        folded into the summary ("the answer is 48"). Anything other than a valid
+        rewind (a plain answer, another tool, a bad target) cuts back to just
+        before the question, leaving the context exactly as it was.
+        """
+        session = self.session
+        if user_id not in session or reply_id not in session:
+            return
+        view = session.view
+        start, end = session.index(user_id), session.index(reply_id)
+        turn = view[start + 1 : end + 1]  # everything after the user's message, reply included
+        if sum(self._reflect_size(e.message) for e in turn) < self.config.reflect_min_tokens:
+            return
+        points = rewind_tool.menu(view, end + 1, rewind_tool.MENU_LIMIT)
+        question = session.append(
+            UserMessage.of(prompts.REFLECT.format(points=points)), tags=(REFLECTION_TAG,)
+        )
+        self._emit(Reflection("started"))
+        outcome: Literal["applied", "declined", "cancelled"] = "declined"
+        try:
+            completion = await self.provider.complete(
+                CompletionRequest(
+                    model=self.config.model.model,
+                    messages=[SystemMessage(content=self.system_prompt), *session.messages()],
+                    tools=self.tools.schemas(),  # unchanged, so the prompt cache still holds
+                    params={**self.config.model.params, **self.config.params},
+                )
+            )
+            answer = session.append(
+                completion.message, usage=completion.usage, tags=(REFLECTION_TAG,)
+            )
+            if await self._apply_reflection(answer, reply_id):
+                outcome = "applied"
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except Exception:
+            outcome = "declined"
+        finally:
+            if outcome != "applied" and question.id in session:
+                session.cut(question.id, [], reason=f"reflect-{outcome}")
+            self._emit(Reflection(outcome))
+
+    def _reflect_size(self, message: Message) -> int:
+        size = estimate_tokens(message)
+        if not self.config.reflect_count_reasoning and isinstance(message, AssistantMessage):
+            size -= len(message.reasoning or "") // 4
+        return size
+
+    async def _apply_reflection(self, answer: MessageEntry, reply_id: str) -> bool:
+        message = answer.message
+        assert isinstance(message, AssistantMessage)
+        tool = self.tools.get("rewind")
+        if tool is None or len(message.tool_calls) != 1 or message.tool_calls[0].name != "rewind":
+            return False
+        call = message.tool_calls[0]
+        try:
+            args = tool.parse(call.arguments)
+        except ToolArgumentError:
+            return False
+        assert isinstance(args, rewind_tool.RewindParams)
+        to, summary = (args.to or "").strip(), (args.summary or "").strip()
+        if not summary or to in ("", "list_all", "trim_last"):
+            return False
+        view = self.session.view
+        turn_end = self.session.index(reply_id) + 1  # the question sits here
+        cut = rewind_tool.resolve_target(to, view, turn_end)
+        if isinstance(cut, str) or cut >= turn_end:
+            return False
+        removed = list(view[cut:turn_end])
+        replacement = await rewind_tool.rewound_step(
+            self.tools, removed, answer, call, summary, to=to, stop=True
+        )
+        self.session.cut(removed[0].id, replacement, reason="rewind:reflect")
+        return True
+
     def _emit_delta(self, delta: Delta) -> None:
         for listener in self._listeners:
             listener(Streaming(delta))
 
     async def aclose(self) -> None:
+        await self.cancel_reflection()
         await self.tools.aclose()
         await self.provider.aclose()
 

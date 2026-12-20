@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from typing import Literal
 
 from pydantic import Field
 
@@ -18,14 +19,16 @@ from rewind.messages import (
     text_parts,
 )
 from rewind.session import MessageEntry, previous_step, step_end
-from rewind.tools.base import Tool, ToolContext, ToolParams, ToolResult
+from rewind.tools.base import Tool, ToolContext, ToolParams, ToolResult, ToolSet
 
 MENU_LIMIT = 60
+SUMMARY_TAG = "rewind-summary"
+"""Tag on the reply a turn-ending rewind leaves in place of the removed work."""
 MIN_PREFIX = 4
 TRUST_LINE = (
     "Only your context changed: files, installs, processes and the python interpreter are as "
-    "they were. Your summary in this call is your memory of the removed part; trust it and "
-    "carry on without re-checking unless something new contradicts it."
+    "they were. The summary above is your memory of the removed part; trust it and carry on "
+    "without re-checking unless something new contradicts it."
 )
 
 
@@ -37,6 +40,14 @@ class RewindParams(ToolParams):
             "removed); 'drop_work' to remove all work since the user's last message; "
             "'drop_last' to remove the previous tool step; 'trim_last' to keep the previous "
             "step's call but replace its output with your summary. Omit to list points."
+        ),
+    )
+    then: Literal["auto", "stop", "continue"] = Field(
+        default="auto",
+        description=(
+            "After rewinding: 'stop' ends your turn (nothing more to do), 'continue' keeps "
+            "working. 'auto' stops when the rewind goes back past the message that started "
+            "this turn, otherwise continues."
         ),
     )
     summary: str | None = Field(
@@ -82,33 +93,24 @@ class Rewind(Tool[RewindParams]):
         removed = list(view[cut:current])
         call = ctx.call
         step = ctx.step
+        stop = args.then == "stop" or (args.then == "auto" and cut <= turn_start(view, current))
 
         async def apply() -> None:
-            lines = [
-                f"Rewound: removed {len(removed)} message(s), about "
-                f"{sum(estimate_tokens(e.message) for e in removed)} tokens."
-            ]
-            stand_ins: list[Message] = []
-            for tool in ctx.tools:
-                note = await tool.rewind_note(removed)
-                if note:
-                    lines.append(note)
-                stand_ins.extend(await tool.rewind_replacement(removed))
-            lines.append(TRUST_LINE)
-            message = ctx.step_message
-            kept_step = MessageEntry(
-                id=step.id,
-                message=AssistantMessage(content=message.content, tool_calls=(call,)),
-                tags=step.tags,
+            replacement = await rewound_step(
+                ctx.tools,
+                removed,
+                step,
+                call,
+                summary,
+                to=to,
+                stop=stop,
+                content=ctx.step_message.content,
             )
-            note_message = ToolMessage(
-                tool_call_id=call.id, name=self.name, content=text_parts("\n".join(lines))
-            )
-            ctx.session.cut(
-                removed[0].id, [*stand_ins, kept_step, note_message], reason=f"rewind:{to}"
-            )
+            ctx.session.cut(removed[0].id, replacement, reason=f"rewind:{to}")
 
         ctx.after_step(apply)
+        if stop:
+            ctx.end_turn()
         return ToolResult.text("Rewinding.")
 
     def _trim(self, ctx: ToolContext, current: int, summary: str) -> ToolResult:
@@ -169,6 +171,63 @@ class Rewind(Tool[RewindParams]):
         return ToolResult.text("Trimmed.")
 
 
+def turn_start(view: Sequence[MessageEntry], current: int) -> int:
+    """View index of the user message that started the turn containing ``current``."""
+    for index in range(current - 1, -1, -1):
+        if isinstance(view[index].message, UserMessage):
+            return index
+    return -1
+
+
+async def rewound_step(
+    tools: ToolSet,
+    removed: Sequence[MessageEntry],
+    step: MessageEntry,
+    call: ToolCall,
+    summary: str,
+    *,
+    to: str,
+    stop: bool,
+    content: str = "",
+) -> list[Message | MessageEntry]:
+    """What replaces ``removed`` (and the rewinding step itself).
+
+    The note is written in code: size removed, plus a line from each tool about
+    what it did in the removed part (files edited, commands run, ...). Tools may
+    also leave stand-ins, e.g. one python call holding all the code that ran.
+
+    A rewind that ends the turn becomes a plain reply holding the summary, as if
+    the agent had answered that way straight off. One that carries on keeps a
+    short ``rewind(to=...)`` call; the summary goes in its result, not twice.
+    """
+    notes: list[str] = []
+    stand_ins: list[Message | MessageEntry] = []
+    for tool in tools:
+        note = await tool.rewind_note(removed)
+        if note:
+            notes.append(note)
+        stand_ins.extend(await tool.rewind_replacement(removed))
+    size = (
+        f"removed {len(removed)} message(s), about "
+        f"{sum(estimate_tokens(e.message) for e in removed)} tokens"
+    )
+    if stop:
+        engine_line = "\n".join([f"[Rewind. {size}.]", *notes])
+        reply = AssistantMessage(content=f"{summary}\n\n{engine_line}")
+        return [*stand_ins, MessageEntry(id=step.id, message=reply, tags=(SUMMARY_TAG,))]
+    short_call = ToolCall(id=call.id, name=call.name, arguments=json.dumps({"to": to}))
+    kept_step = MessageEntry(
+        id=step.id,
+        message=AssistantMessage(content=content, tool_calls=(short_call,)),
+        tags=step.tags,
+    )
+    lines = [f"Rewound: {size}.", f"Summary: {summary}", *notes, TRUST_LINE]
+    note_message = ToolMessage(
+        tool_call_id=call.id, name=call.name, content=text_parts("\n".join(lines))
+    )
+    return [*stand_ins, kept_step, note_message]
+
+
 def resolve_target(to: str, view: Sequence[MessageEntry], current: int) -> int | str:
     """View index of the first entry to remove, or an error message."""
     if to == "drop_work":
@@ -199,9 +258,9 @@ def resolve_target(to: str, view: Sequence[MessageEntry], current: int) -> int |
     return cut
 
 
-def menu(view: Sequence[MessageEntry], current: int, limit: int | None) -> str:
+def menu(view: Sequence[MessageEntry], current: int, limit: int | None, *, first: int = 0) -> str:
     rows: list[str] = []
-    for index in range(current):
+    for index in range(first, current):
         entry = view[index]
         if not isinstance(entry.message, UserMessage | AssistantMessage):
             continue

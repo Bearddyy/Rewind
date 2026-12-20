@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 from rewind.config import ModelProfile
 from rewind.engine import Engine, EngineConfig
@@ -55,17 +56,21 @@ def make_engine(
     replies: Sequence[Reply],
     *,
     tools: Sequence[str] | None = ("bash", "read", "edit", "write", "rewind"),
+    reflect: bool = False,
+    **options: Any,
 ) -> tuple[Engine, FakeProvider]:
     provider = FakeProvider(replies)
 
     def factory(_: ModelProfile) -> Provider:
         return provider
 
+    defaults: dict[str, Any] = {"reflect": reflect, "reflect_min_tokens": 0}
     engine = Engine(
         EngineConfig(
             model=ModelProfile("main", "http://unused", "fake"),
             cwd=tmp_path,
             home=tmp_path / ".home",
+            **(defaults | options),
         ),
         session=Session(),
         tools=ToolSet.from_registry(tools),

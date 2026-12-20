@@ -73,11 +73,18 @@ class Condition:
     system_prompt: str
     collapse: bool
     trim_hints: bool
+    reflect: bool
+    """Ask after each turn whether to rewind it (waited for, so it shows in the results)."""
 
 
 CONDITIONS = {
     "plain": Condition(
-        "plain", ("bash", "read", "edit", "write"), prompts.PLAIN, collapse=False, trim_hints=False
+        "plain",
+        ("bash", "read", "edit", "write"),
+        prompts.PLAIN,
+        collapse=False,
+        trim_hints=False,
+        reflect=False,
     ),
     "rewind": Condition(
         "rewind",
@@ -85,6 +92,7 @@ CONDITIONS = {
         prompts.MAIN,
         collapse=True,
         trim_hints=True,
+        reflect=True,
     ),
 }
 
@@ -208,6 +216,7 @@ async def run_one(
             collapse_failed_calls=condition.collapse,
             collapse_edit_episodes=condition.collapse,
             trim_hints=condition.trim_hints,
+            reflect=condition.reflect,
         ),
         session=Session(log),
         tools=ToolSet.from_registry(condition.tools),
@@ -216,6 +225,7 @@ async def run_one(
     try:
         for index, turn in enumerate(task.turns):
             await engine.run(turn)
+            await engine.settle()
             if index < len(task.between_turns):
                 task.between_turns[index](workspace)
         check = task.check(workspace)

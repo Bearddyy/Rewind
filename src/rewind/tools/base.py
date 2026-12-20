@@ -111,6 +111,10 @@ class ToolContext(Protocol):
         """
         ...
 
+    def end_turn(self) -> None:
+        """End the turn after this step: the model is not called again."""
+        ...
+
     async def sh(self, command: str, *, timeout: float = 120.0) -> ShellResult: ...
 
     async def spawn_agent(

@@ -29,10 +29,12 @@ from rewind.engine import (
     EngineConfig,
     EngineEvent,
     ProviderFactory,
+    Reflection,
     Streaming,
     ToolFinished,
     ToolStarted,
 )
+from rewind.history import Timeline
 from rewind.messages import ImagePart, UserMessage, joined_text
 from rewind.plugins import load_plugins
 from rewind.provider import OpenAICompatible
@@ -81,6 +83,7 @@ class Chat:
         self.task: asyncio.Task[None] | None = None
         self.error: str | None = None
         self.queues: set[asyncio.Queue[dict[str, Any]]] = set()
+        self.timeline = Timeline.of(session)
         session.subscribe(self._on_entry)
         engine.subscribe(self._on_event)
 
@@ -96,17 +99,29 @@ class Chat:
         return {
             "type": "snapshot",
             "info": self.info.model_dump(),
-            "view": [e.model_dump(mode="json") for e in self.session.view],
+            "items": self.timeline.to_json(),
+            "saved": self.timeline.saved,
             "running": self.running,
+            "reflecting": self.engine.reflecting,
             "error": self.error,
         }
 
     def _on_entry(self, entry: Entry) -> None:
+        fold = self.timeline.apply(entry)
         match entry:
             case MessageEntry():
                 self.broadcast({"type": "entry", "entry": entry.model_dump(mode="json")})
             case CutEntry():
-                self.broadcast({"type": "cut", "cut": entry.model_dump(mode="json")})
+                self.broadcast(
+                    {
+                        "type": "cut",
+                        "cut_from": entry.cut_from,
+                        "reason": entry.reason,
+                        "fold": fold.to_json() if fold else None,
+                        "replacement": [e.model_dump(mode="json") for e in entry.replacement],
+                        "saved": self.timeline.saved,
+                    }
+                )
 
     def _on_event(self, event: EngineEvent) -> None:
         match event:
@@ -116,6 +131,8 @@ class Chat:
                 self.broadcast({"type": "tool_finished", "call_id": call.id})
             case Streaming(delta=delta):
                 self.broadcast({"type": "delta", "kind": delta.kind, "text": delta.text})
+            case Reflection(state=state):
+                self.broadcast({"type": "reflection", "state": state})
 
 
 @dataclass

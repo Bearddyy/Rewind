@@ -9,11 +9,15 @@ const state = {
   sessions: [],
   current: null, // session id
   info: null,
-  view: [],
+  items: [], // the context, with what rewinds removed folded in place
+  saved: 0, // estimated tokens rewinds have taken out of the context
+  freshFold: null, // id of the fold the latest live rewind made (it glitches)
+  openFolds: new Set(),
   running: false,
   error: null,
   activeTool: null,
   live: null, // reply being streamed: {content, reasoning, tools: []}
+  reflecting: false, // the engine is asking whether to rewind the last turn
   source: null,
   pending: [], // images waiting to be sent: {media_type, data, url}
   defaultCwd: "",
@@ -184,10 +188,34 @@ function renderSidebar() {
   );
 }
 
+function tokens(n) {
+  return Math.abs(n) >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`;
+}
+
 function renderHeader() {
   $("#title").textContent = state.info?.title || (state.current ? "untitled" : "Rewind.");
   $("#cwd").textContent = state.info?.cwd || "";
   $("#archive").hidden = !state.current;
+  const saved = $("#saved");
+  saved.hidden = !state.current;
+  const text = `⟲ ${tokens(Math.max(0, state.saved))} saved`;
+  saved.textContent = text;
+  saved.dataset.text = text;
+}
+
+// The engine asking, in the background, whether to rewind the last turn.
+const SPIN = ["░", "▒", "▓", "█", "▓", "▒"];
+let spinTimer = 0;
+
+function spinner() {
+  const node = el("span", { class: "spin", text: SPIN[0] });
+  let i = 0;
+  clearInterval(spinTimer);
+  spinTimer = setInterval(() => {
+    if (!node.isConnected) return clearInterval(spinTimer);
+    node.textContent = SPIN[++i % SPIN.length];
+  }, 110);
+  return node;
 }
 
 function renderStatus() {
@@ -196,6 +224,12 @@ function renderStatus() {
     const tool = state.activeTool ? `${state.activeTool.name} ${shortArgs(parseArgs(state.activeTool.arguments))}` : "thinking";
     status.className = "";
     status.replaceChildren(el("span", { class: "bar", text: "▓▒░ " }), tool);
+    status.hidden = false;
+  } else if (state.reflecting) {
+    status.className = "reflecting";
+    if (!status.querySelector(".spin")) {
+      status.replaceChildren(spinner(), " ⟲ rewind. is reviewing the last turn in the background");
+    }
     status.hidden = false;
   } else if (state.error) {
     status.className = "error";
@@ -208,6 +242,13 @@ function renderStatus() {
   $("#stop").hidden = !state.running;
 }
 
+function walk(items, visit) {
+  for (const item of items) {
+    if (item.type === "fold") walk(item.items, visit);
+    else visit(item);
+  }
+}
+
 function renderTranscript() {
   const box = $("#transcript");
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
@@ -216,33 +257,80 @@ function renderTranscript() {
     return;
   }
   const results = new Map();
-  for (const entry of state.view) {
+  walk(state.items, (entry) => {
     if (entry.message.role === "tool") results.set(entry.message.tool_call_id, entry);
-  }
-  const nodes = [];
-  for (const entry of state.view) {
-    const m = entry.message;
-    const synthetic = entry.tags.includes("synthetic");
-    if (m.role === "user") {
-      nodes.push(el("div", { class: "msg user" }, textOf(m.content), ...images(m.content)));
-    } else if (m.role === "assistant") {
-      const node = el("div", { class: "msg assistant" });
-      if (m.reasoning) {
-        node.append(el("details", { class: "thinking" }, el("summary"), el("div", { text: m.reasoning })));
-      }
-      if (m.content.trim()) {
-        const text = el("div", { class: "text" });
-        text.innerHTML = markdown(m.content);
-        node.append(text);
-      }
-      for (const call of m.tool_calls) node.append(renderCall(call, results.get(call.id), synthetic));
-      nodes.push(node);
-    }
-  }
+  });
+  const nodes = renderItems(state.items, results, true);
   if (!nodes.length) nodes.push(el("div", { class: "msg", style: "color: var(--muted)" }, "New chat. Say something."));
   box.replaceChildren(...nodes);
   if (state.live) box.append(liveNode());
   if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+function renderItems(items, results, top) {
+  const nodes = [];
+  for (const item of items) {
+    const node = item.type === "fold" ? renderFold(item, results) : renderEntry(item, results, top);
+    if (node) nodes.push(node);
+  }
+  return nodes;
+}
+
+function renderEntry(entry, results, top) {
+  const m = entry.message;
+  const reflection = entry.tags.includes("reflection");
+  if (reflection && top) return null; // the question being asked right now; the spinner covers it
+  if (m.role === "user") {
+    if (reflection) {
+      return el("div", { class: "msg engine" }, el("div", { class: "who", text: "// Rewind. engine" }), textOf(m.content));
+    }
+    return el("div", { class: "msg user" }, textOf(m.content), ...images(m.content));
+  }
+  if (m.role !== "assistant") return null;
+  const summary = entry.tags.includes("rewind-summary");
+  const node = el("div", { class: `msg assistant${summary ? " summary" : ""}` });
+  if (summary) node.append(el("div", { class: "who", text: "⟲ summary" }));
+  if (m.reasoning) {
+    node.append(el("details", { class: "thinking" }, el("summary"), el("div", { text: m.reasoning })));
+  }
+  if (m.content.trim()) {
+    const text = el("div", { class: "text" });
+    text.innerHTML = markdown(m.content);
+    node.append(text);
+  }
+  const synthetic = entry.tags.includes("synthetic");
+  for (const call of m.tool_calls) node.append(renderCall(call, results.get(call.id), synthetic));
+  return node;
+}
+
+const REASONS = {
+  "rewind:reflect": ["agent", "end-of-turn rewind"],
+  "failed-call": ["auto", "failed call retried"],
+  "edit-episode": ["auto", "edits collapsed"],
+  trim: ["agent", "output trimmed"],
+};
+
+function renderFold(fold, results) {
+  const [kind, why] = REASONS[fold.reason] || (fold.reason.startsWith("rewind:") ? ["agent", `rewind ${fold.reason.slice(7)}`] : ["auto", fold.reason]);
+  const label = el("span", { class: "label", "data-text": "Rewound.", text: "Rewound." });
+  if (fold.id === state.freshFold) label.classList.add("burst");
+  const sign = fold.saved >= 0 ? "−" : "+";
+  const meta = `${fold.messages} msg · ${sign}${tokens(Math.abs(fold.saved))} tok · ${why}`;
+  const details = el(
+    "details",
+    {
+      class: `fold ${kind}`,
+      ontoggle: (event) => {
+        if (event.target !== details) return;
+        if (details.open) state.openFolds.add(fold.id);
+        else state.openFolds.delete(fold.id);
+      },
+    },
+    el("summary", {}, el("span", { class: "mark", text: "⟲ " }), label, el("span", { class: "meta", text: meta })),
+    el("div", { class: "fold-body" }, ...renderItems(fold.items, results, false))
+  );
+  if (state.openFolds.has(fold.id)) details.open = true;
+  return details;
 }
 
 // The reply being streamed is drawn in its own node, redrawn at most once a frame.
@@ -295,13 +383,13 @@ function scheduleLive() {
 function renderCall(call, resultEntry, synthetic) {
   const args = parseArgs(call.arguments);
   const result = resultEntry?.message;
-  if (call.name === "rewind" && args?.summary && result && !result.is_error) {
+  if (call.name === "rewind" && args?.to && args.to !== "trim_last" && result && !result.is_error) {
     return el(
       "div",
       { class: "rewind-note" },
-      el("div", { class: "head", text: `⟲ REWIND ${args.to ?? ""}` }),
-      el("div", { text: args.summary }),
-      el("details", {}, el("summary", { text: "note" }), el("pre", { text: textOf(result.content) }))
+      el("div", { class: "head", text: `⟲ rewind(to=${args.to})` }),
+      args.summary ? el("div", { text: args.summary }) : null,
+      el("pre", { class: "note", text: textOf(result.content) })
     );
   }
   const classes = ["tool"];
@@ -350,10 +438,11 @@ function renderAll() {
 }
 
 function glitch() {
-  const box = $("#transcript");
-  box.classList.remove("rewinding");
-  void box.offsetWidth;
-  box.classList.add("rewinding");
+  for (const node of [$("#transcript"), $("#saved")]) {
+    node.classList.remove("rewinding");
+    void node.offsetWidth;
+    node.classList.add("rewinding");
+  }
 }
 
 // ------------------------------------------------------------------ sessions
@@ -369,7 +458,11 @@ async function loadSessions() {
 function openSession(id) {
   if (state.source) state.source.close();
   state.current = id;
-  state.view = [];
+  state.items = [];
+  state.saved = 0;
+  state.freshFold = null;
+  state.openFolds = new Set();
+  state.reflecting = false;
   state.info = state.sessions.find((s) => s.id === id) || null;
   state.running = false;
   state.error = null;
@@ -404,7 +497,9 @@ function handle(event) {
     }
     case "snapshot":
       state.live = null;
-      state.view = event.view;
+      state.items = event.items;
+      state.saved = event.saved;
+      state.reflecting = event.reflecting;
       state.info = event.info;
       state.running = event.running;
       state.error = event.error;
@@ -412,16 +507,23 @@ function handle(event) {
       break;
     case "entry":
       if (event.entry.message.role === "assistant") state.live = null;
-      state.view.push(event.entry);
+      state.items.push(event.entry);
       if (event.entry.message.role === "tool") state.activeTool = null;
       renderTranscript();
       renderStatus();
       break;
     case "cut": {
-      const index = state.view.findIndex((e) => e.id === event.cut.cut_from);
-      if (index >= 0) state.view = state.view.slice(0, index).concat(event.cut.replacement);
-      glitch();
+      const index = state.items.findIndex((i) => i.type !== "fold" && i.id === event.cut_from);
+      if (index >= 0) {
+        state.items = state.items.slice(0, index).concat(event.fold ? [event.fold] : [], event.replacement);
+      }
+      state.saved = event.saved;
+      if (event.fold) {
+        state.freshFold = event.fold.id; // an undone question folds nothing and changes nothing
+        glitch();
+      }
       renderTranscript();
+      renderHeader();
       break;
     }
     case "tool_started":
@@ -429,6 +531,10 @@ function handle(event) {
       renderStatus();
       break;
     case "tool_finished":
+      break;
+    case "reflection":
+      state.reflecting = event.state === "started";
+      renderStatus();
       break;
     case "turn":
     case "info":

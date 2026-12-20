@@ -1,0 +1,279 @@
+"""Rewinds that end the turn, and the end-of-turn reflection."""
+
+import asyncio
+import json
+from collections.abc import Coroutine
+from pathlib import Path
+from typing import Any
+
+from helpers import FakeProvider, Reply, call, make_engine, says, shape, tool_text
+
+from rewind.engine import Engine
+from rewind.messages import AssistantMessage, UserMessage, joined_text
+from rewind.provider import Completion, CompletionRequest, DeltaListener
+from rewind.tools.rewind import SUMMARY_TAG
+
+
+def run[T](coro: Coroutine[Any, Any, T]) -> T:
+    return asyncio.run(coro)
+
+
+def first_reply_id(engine: Engine) -> str:
+    return engine.session.view[1].id
+
+
+def last_reply(engine: Engine) -> AssistantMessage:
+    message = engine.session.view[-1].message
+    assert isinstance(message, AssistantMessage)
+    return message
+
+
+# -- the agent's own rewinds ------------------------------------------------------
+
+
+def test_rewinding_past_the_turn_ends_it_with_the_summary_as_the_reply(tmp_path: Path) -> None:
+    """The chat from the bug report: no extra turn re-answering the old request."""
+
+    def rewind_to_linked_list() -> AssistantMessage:
+        return says(call("rewind", to=first_reply_id(engine), summary="Dropped the website work."))
+
+    engine, provider = make_engine(
+        tmp_path,
+        [
+            says(text="linked list code"),
+            says(call("bash", command="echo website")),
+            says(text="here is a file"),
+            says(call("rewind")),
+            rewind_to_linked_list,
+            # no more replies: another model call would fail the test
+        ],
+    )
+
+    async def go() -> AssistantMessage:
+        await engine.run("Reverse a linked list")
+        await engine.run("Show me a random website file")
+        return await engine.run("Rewind back to before any of the website stuff")
+
+    reply = run(go())
+    assert shape(engine.session.messages()) == ["U", "A", "A"]
+    assert not provider.replies
+    final = last_reply(engine)
+    assert reply == final
+    assert final.content.startswith("Dropped the website work.")
+    assert "[Rewind. removed" in final.content and "echo website" in final.content
+    assert SUMMARY_TAG in engine.session.view[-1].tags
+
+
+def test_continuing_rewind_keeps_a_short_call_and_puts_the_summary_in_the_note(
+    tmp_path: Path,
+) -> None:
+    def rewind_continue() -> AssistantMessage:
+        return says(
+            call("rewind", to=first_reply_id(engine), summary="Checked; fine.", then="continue")
+        )
+
+    engine, _ = make_engine(
+        tmp_path,
+        [says(text="one"), says(call("bash", command="true")), rewind_continue, says(text="ok")],
+    )
+
+    async def go() -> None:
+        await engine.run("first")
+        await engine.run("second")
+
+    run(go())
+    messages = engine.session.messages()
+    assert shape(messages) == ["U", "A", "A:rewind", "T:rewind", "A"]
+    rewind_call = messages[2]
+    assert isinstance(rewind_call, AssistantMessage)
+    assert json.loads(rewind_call.tool_calls[0].arguments) == {"to": first_reply_id(engine)}
+    assert "Summary: Checked; fine." in tool_text(messages[3])
+
+
+def test_rewind_within_the_turn_continues_unless_told_to_stop(tmp_path: Path) -> None:
+    engine, _ = make_engine(
+        tmp_path,
+        [
+            says(call("bash", command="true")),
+            says(call("rewind", to="drop_work", summary="set up")),
+            says(text="continued"),
+        ],
+    )
+    reply = run(engine.run("go"))
+    assert reply.content == "continued"
+
+    engine, provider = make_engine(
+        tmp_path,
+        [
+            says(call("bash", command="true")),
+            says(call("rewind", to="drop_work", summary="Done.", then="stop")),
+        ],
+    )
+    reply = run(engine.run("go"))
+    assert shape(engine.session.messages()) == ["U", "A"]
+    assert reply.content.startswith("Done.")
+    assert not provider.replies
+
+
+# -- end-of-turn reflection ---------------------------------------------------------
+
+
+def reflecting(tmp_path: Path, replies: list[Reply], **options: Any) -> tuple[Engine, FakeProvider]:
+    return make_engine(tmp_path, replies, reflect=True, **options)
+
+
+def turn_then_settle(engine: Engine, text: str = "do the thing") -> list[str]:
+    """Run a turn, note the view, let the reflection finish; return the noted ids."""
+
+    async def go() -> list[str]:
+        await engine.run(text)
+        before = [e.id for e in engine.session.view]
+        await engine.settle()
+        return before
+
+    return run(go())
+
+
+def test_reflection_replaces_the_whole_turn_with_the_summary(tmp_path: Path) -> None:
+    engine, provider = reflecting(
+        tmp_path,
+        [
+            AssistantMessage(
+                content="", reasoning="let me count", tool_calls=(call("bash", command="seq 48"),)
+            ),
+            AssistantMessage(content="There are 48 lines.", reasoning="it printed 48"),
+            says(call("rewind", to="drop_work", summary="The answer is 48.")),
+        ],
+    )
+    turn_then_settle(engine)
+    messages = engine.session.messages()
+    assert shape(messages) == ["U", "A"]
+    assert last_reply(engine).content.startswith("The answer is 48.")
+    assert "seq 48" in last_reply(engine).content  # the code-written note
+    question = provider.requests[-1].messages[-1]
+    assert isinstance(question, UserMessage)
+    assert "[Rewind. engine, not the user]" in joined_text(question.content)
+
+
+def test_reflection_on_a_turn_without_tools(tmp_path: Path) -> None:
+    engine, _ = reflecting(
+        tmp_path,
+        [
+            AssistantMessage(content="48", reasoning="long working " * 40),
+            says(call("rewind", to="drop_work", summary="The answer is 48.")),
+        ],
+    )
+    turn_then_settle(engine, "what is 6 * 8?")
+    assert shape(engine.session.messages()) == ["U", "A"]
+    assert last_reply(engine).content.startswith("The answer is 48.")
+
+
+def test_reflection_declined_leaves_the_context_exactly_as_it_was(tmp_path: Path) -> None:
+    engine, provider = reflecting(
+        tmp_path, [says(call("bash", command="true")), says(text="Done."), says(text="no")]
+    )
+    before = turn_then_settle(engine)
+    assert len(provider.requests) == 3  # the question was asked
+    assert [e.id for e in engine.session.view] == before
+
+
+def test_reflection_may_rewind_into_earlier_turns(tmp_path: Path) -> None:
+    def rewind_to_first_answer() -> AssistantMessage:
+        return says(call("rewind", to=first_reply_id(engine), summary="Second part: done."))
+
+    engine, _ = reflecting(
+        tmp_path,
+        [
+            says(text="first answer"),
+            says(text="no"),
+            says(call("bash", command="true")),
+            says(text="second answer"),
+            rewind_to_first_answer,
+        ],
+    )
+    turn_then_settle(engine, "one")
+    turn_then_settle(engine, "two")
+    assert shape(engine.session.messages()) == ["U", "A", "A"]
+    assert last_reply(engine).content.startswith("Second part: done.")
+
+
+def test_small_turns_are_not_reflected_on(tmp_path: Path) -> None:
+    engine, provider = reflecting(tmp_path, [says(text="hi")], reflect_min_tokens=600)
+    turn_then_settle(engine, "hello")
+    assert len(provider.requests) == 1
+
+
+def test_reasoning_counts_towards_the_threshold_unless_disabled(tmp_path: Path) -> None:
+    def thoughtful() -> list[Reply]:
+        return [AssistantMessage(content="48", reasoning="x" * 4000), says(text="no")]
+
+    engine, provider = reflecting(tmp_path, thoughtful(), reflect_min_tokens=600)
+    turn_then_settle(engine)
+    assert len(provider.requests) == 2
+
+    engine, provider = reflecting(
+        tmp_path, thoughtful(), reflect_min_tokens=600, reflect_count_reasoning=False
+    )
+    turn_then_settle(engine)
+    assert len(provider.requests) == 1
+
+
+class SlowReflection(FakeProvider):
+    """Takes ``delay`` seconds to answer the reflection question."""
+
+    def __init__(self, replies: list[Reply], delay: float) -> None:
+        super().__init__(replies)
+        self.delay = delay
+
+    async def complete(
+        self, request: CompletionRequest, on_delta: DeltaListener | None = None
+    ) -> Completion:
+        last = request.messages[-1]
+        if isinstance(last, UserMessage) and "Rewind. engine" in joined_text(last.content):
+            await asyncio.sleep(self.delay)
+        return await super().complete(request, on_delta)
+
+
+def slow_engine(tmp_path: Path, replies: list[Reply], delay: float) -> Engine:
+    engine, _ = reflecting(tmp_path, [], reflect_grace=0.3)
+    engine.provider = SlowReflection(replies, delay)
+    return engine
+
+
+def test_new_message_waits_briefly_for_reflection(tmp_path: Path) -> None:
+    engine = slow_engine(
+        tmp_path,
+        [
+            says(call("bash", command="true")),
+            says(text="first done"),
+            says(call("rewind", to="drop_work", summary="First: done.")),
+            says(text="second done"),
+        ],
+        delay=0.05,
+    )
+
+    async def go() -> None:
+        await engine.run("first")
+        await engine.run("second")  # arrives while the reflection is still thinking
+        await engine.cancel_reflection()
+
+    run(go())
+    assert shape(engine.session.messages()) == ["U", "A", "U", "A"]
+    assert engine.session.messages()[1].model_dump()["content"].startswith("First: done.")
+
+
+def test_new_message_cancels_a_slow_reflection_and_cleans_up(tmp_path: Path) -> None:
+    engine = slow_engine(
+        tmp_path,
+        [says(call("bash", command="true")), says(text="first done"), says(text="second done")],
+        delay=30,
+    )
+
+    async def go() -> None:
+        await engine.run("first")
+        await engine.run("second")
+        await engine.cancel_reflection()
+
+    run(go())
+    assert shape(engine.session.messages()) == ["U", "A:bash", "T:bash", "A", "U", "A"]
+    assert all("reflection" not in e.tags for e in engine.session.view)

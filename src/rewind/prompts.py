@@ -49,6 +49,21 @@ MAIN = "\n".join([_HEADER, _TOOLS + _AUTO_CLEAN, _REWIND, _FOOTER])
 PLAIN = "\n".join([_HEADER, _TOOLS, _FOOTER])
 """Baseline prompt without rewind features (for evals)."""
 
+REFLECT = """\
+[Rewind. engine, not the user] Your reply has been sent and the turn is over. Before the \
+user's next message, you may rewind your context.
+Rewinding keeps the point you choose and replaces everything after it (thinking, tool \
+calls and their output, replies) with your summary, which then stands as your reply. So \
+the summary must hold what the user was told and anything you will need later: answers, \
+what changed on disk or in the environment, key findings. It can be one line, e.g. "The \
+answer is 48."
+- To rewind, call rewind with a point from the list below ("drop_work" is everything \
+after the user's last message) and the summary.
+- If you still need the detail, answer just "no".
+
+{points}
+"""
+
 SUB_AGENT = """\
 You are a sub-agent of Rewind., working on the user's Linux machine for another agent.
 

@@ -8,23 +8,36 @@ import json
 import os
 import signal
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
 from rewind import theme
 from rewind.config import ModelProfile, Settings
-from rewind.engine import Engine, EngineConfig, EngineEvent, Streaming, ToolFinished, ToolStarted
+from rewind.engine import (
+    REFLECTION_TAG,
+    Engine,
+    EngineConfig,
+    EngineEvent,
+    Reflection,
+    Streaming,
+    ToolFinished,
+    ToolStarted,
+)
+from rewind.history import Fold, Timeline
 from rewind.messages import (
     AssistantMessage,
     ImagePart,
     ToolCall,
+    ToolMessage,
     UserMessage,
     image_media_type,
     joined_text,
 )
 from rewind.plugins import load_plugins
-from rewind.session import CutEntry, Entry, MessageEntry
+from rewind.session import CutEntry, Entry, MessageEntry, Session
 from rewind.store import SessionInfo, SessionLocked, SessionStore
+from rewind.tools.rewind import SUMMARY_TAG
 
 
 def out(text: str = "") -> None:
@@ -45,10 +58,101 @@ def short_args(call: ToolCall, limit: int = 100) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-class Printer:
+REASONS = {
+    "rewind:reflect": "end-of-turn rewind",
+    "failed-call": "failed call retried",
+    "edit-episode": "edits collapsed",
+    "trim": "output trimmed",
+}
+EXPAND_KEY = "Ctrl+O"
+
+
+def fold_line(fold: Fold, *, hint: bool = True) -> str:
+    why = REASONS.get(fold.reason) or fold.reason.replace("rewind:", "rewind ")
+    sign = "-" if fold.saved >= 0 else "+"
+    meta = f"  {fold.messages} msg · {sign}{abs(fold.saved)} tok · {why}"
+    if hint:
+        meta += f" · {EXPAND_KEY} or /rewound to expand"
+    return theme.paint("⟲ Rewound.", theme.CYAN) + theme.paint(meta, theme.MUTED)
+
+
+def show_fold(fold: Fold, depth: int = 0) -> None:
+    """Print what a rewind removed, dimmed and indented."""
+    pad = "  " * depth + "│ "
+
+    def dim(text: str, colour: str = theme.MUTED) -> None:
+        for line in text.splitlines() or [""]:
+            out(theme.paint(pad + line[:200], colour))
+
+    for item in fold.items:
+        if isinstance(item, Fold):
+            out("  " * depth + "│ " + fold_line(item, hint=False))
+            show_fold(item, depth + 1)
+            continue
+        message = item.message
+        if isinstance(message, UserMessage):
+            prefix = "// engine: " if REFLECTION_TAG in item.tags else "> "
+            dim(prefix + joined_text(message.content), theme.CYAN)
+        elif isinstance(message, AssistantMessage):
+            if message.reasoning:
+                dim(f"░ thinking ({len(message.reasoning)} chars)")
+            if message.content.strip():
+                dim(message.content.strip(), theme.FG)
+            for call in message.tool_calls:
+                dim(f"▓▒░ {call.name} {short_args(call)}", theme.ACCENT)
+        elif isinstance(message, ToolMessage):
+            lines = joined_text(message.content).splitlines()
+            dim(
+                "\n".join(
+                    ["    " + line for line in lines[:4]] + (["    …"] if len(lines) > 4 else [])
+                )
+            )
+
+
+class Prompt:
+    """The input line; lets background output print above it without wrecking it."""
+
     def __init__(self) -> None:
+        self.active = False
+        self.marker = ""
+
+    def text(self) -> str:
+        prompt = f"\n{self.marker}> "
+        return f"{theme.base()}{prompt}" if theme.enabled() else prompt
+
+    def above(self, text: str) -> None:
+        if not self.active or not sys.stdout.isatty():
+            out(text)
+            return
+        buffer = _line_buffer()
+        sys.stdout.write("\r\x1b[K")
+        out(text)
+        sys.stdout.write(self.text().lstrip("\n") + buffer)
+        sys.stdout.flush()
+
+    def set_marker(self, marker: str) -> None:
+        if marker == self.marker:
+            return
+        self.marker = marker
+        if self.active and sys.stdout.isatty():
+            sys.stdout.write("\r\x1b[K" + self.text().lstrip("\n") + _line_buffer())
+            sys.stdout.flush()
+
+
+def _line_buffer() -> str:
+    try:
+        import readline
+    except ImportError:
+        return ""
+    return readline.get_line_buffer()
+
+
+class Printer:
+    def __init__(self, session: Session, prompt: Prompt) -> None:
         self.streamed = False  # the current reply's text has been printed as it came
         self.thinking = False
+        self.timeline = Timeline.of(session)
+        self.prompt = prompt
 
     def write_stream(self, text: str) -> None:
         if theme.enabled():
@@ -66,26 +170,57 @@ class Printer:
         self.streamed = self.thinking = False
 
     def on_entry(self, entry: Entry) -> None:
+        fold = self.timeline.apply(entry)
         match entry:
+            case MessageEntry(tags=tags) if REFLECTION_TAG in tags:
+                pass  # the engine's end-of-turn question and its answer
             case MessageEntry(message=AssistantMessage() as message):
                 streamed = self.streamed
                 self.end_stream()
                 if message.content.strip() and not streamed:
                     out()
                     out(message.content.strip())
-            case CutEntry():
-                out(
-                    theme.paint(
-                        f"⟲ rewound [{entry.reason}] → {len(entry.replacement)} entr"
-                        f"{'y' if len(entry.replacement) == 1 else 'ies'} replace the tail",
-                        theme.CYAN,
-                    )
-                )
+            case CutEntry() if fold is not None:
+                self.end_stream()
+                self.rewound(fold)
+                for kept in entry.replacement:
+                    if SUMMARY_TAG in kept.tags and isinstance(kept.message, AssistantMessage):
+                        self.prompt.above(theme.paint("⟲ ", theme.CYAN) + kept.message.content)
             case _:
                 pass
 
+    def rewound(self, fold: Fold) -> None:
+        """The fold line, glitching for a moment as it lands."""
+        line = fold_line(fold)
+        if theme.enabled() and not self.prompt.active:
+            label = "⟲ Rewound."
+            for amount in (0.6, 0.35, 0.15):
+                frame = theme.paint(theme.glitch(label, amount=amount), theme.ACCENT)
+                sys.stdout.write(f"\r{theme.base()}{frame}\x1b[K")
+                sys.stdout.flush()
+                time.sleep(0.05)
+            sys.stdout.write("\r\x1b[K")
+        self.prompt.above(line)
+
+    def expand(self, nth: int = 1) -> None:
+        folds = self.timeline.folds()
+        if not 1 <= nth <= len(folds):
+            out(
+                theme.paint(
+                    "nothing rewound yet" if not folds else f"only {len(folds)}", theme.MUTED
+                )
+            )
+            return
+        fold = folds[-nth]
+        out(fold_line(fold, hint=False))
+        show_fold(fold)
+
     def on_event(self, event: EngineEvent) -> None:
         match event:
+            case Reflection(state="started"):
+                self.prompt.set_marker(theme.paint("░ ", theme.MUTED))
+            case Reflection():
+                self.prompt.set_marker("")
             case Streaming(delta=delta):
                 if delta.kind == "text":
                     text = delta.text
@@ -108,6 +243,15 @@ class Printer:
                 colour = theme.ACCENT_INK if result.is_error else theme.MUTED
                 for line in preview:
                     out(theme.paint("    " + line[:160], colour))
+
+
+def bind_keys() -> None:
+    """Ctrl+O expands the last rewind (Ctrl+H is Backspace in many terminals)."""
+    try:
+        import readline
+    except ImportError:
+        return
+    readline.parse_and_bind(r'"\C-o": "\C-a\C-k/rewound\n"')
 
 
 def parse_user_input(text: str, cwd: Path) -> UserMessage:
@@ -220,7 +364,8 @@ async def _session_main(
         EngineConfig(model=main, cwd=cwd, home=settings.data_dir, profiles=settings.profiles),
         session=session,
     )
-    printer = Printer()
+    prompt = Prompt()
+    printer = Printer(session, prompt)
     session.subscribe(printer.on_entry)
     engine.subscribe(printer.on_event)
     try:
@@ -234,7 +379,8 @@ async def _session_main(
             out(theme.paint(f"resumed: {len(session.view)} messages in context", theme.CYAN))
         out(
             theme.paint(
-                "@file.png attaches an image · /exit or Ctrl+D quits · Ctrl+C interrupts a turn",
+                "@file.png attaches an image · /rewound [n] or Ctrl+O shows what a rewind removed"
+                " · /exit or Ctrl+D quits · Ctrl+C interrupts a turn",
                 theme.MUTED,
             )
         )
@@ -247,17 +393,23 @@ async def _session_main(
                 out(theme.paint("(Ctrl+D or /exit to quit)", theme.MUTED))
 
         asyncio.get_running_loop().add_signal_handler(signal.SIGINT, interrupt)
+        bind_keys()
         while True:
+            prompt.active = True
             try:
-                line = await asyncio.to_thread(
-                    input, f"{theme.base()}\n> " if theme.enabled() else "\n> "
-                )
+                line = await asyncio.to_thread(input, prompt.text())
             except EOFError:
                 return 0
+            finally:
+                prompt.active = False
             if not line.strip():
                 continue
             if line.strip() in ("/exit", "/quit"):
                 return 0
+            command, _, rest = line.strip().partition(" ")
+            if command == "/rewound":
+                printer.expand(int(rest) if rest.strip().isdigit() else 1)
+                continue
             task = asyncio.create_task(engine.run(titled(parse_user_input(line, cwd))))
             current[:] = [task]
             try:
