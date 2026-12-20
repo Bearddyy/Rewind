@@ -36,6 +36,11 @@ the chat on top and, while sub-agents run, a column for each one underneath
 handed to the agent that started it.
 
 - Enter sends; Ctrl+J or Alt+Enter starts a new line; ↑/↓ recall earlier messages.
+- Enter while the agent is working queues the message instead of interrupting:
+  it goes in, as written, when the current model reply or tool call returns
+  (several go in one after another). Queued messages wait above the composer;
+  click ✕ to take one back. Interrupting hands all queued messages back to the
+  composer.
 - `@image.png`, or dropping an image file on the terminal, attaches it. The chat
   shows a dithered ASCII preview; the model gets the real image.
 - Click a pane's **■ stop**, or Tab (or Ctrl+N) to the pane and press `s`. The
@@ -58,6 +63,10 @@ chat has its own working folder, engine and log. Images can be attached from the
 camera, the gallery, paste or drag and drop. Chats are shared with the CLI: a
 session started in the terminal can be continued in the browser (a lock stops
 two processes driving one chat at once).
+
+While the agent is working the send button reads **QUEUE**: the message joins
+the conversation at the next step without stopping the turn, and ✕ takes it
+back. **Stop** returns queued messages to the input box.
 
 There is no authentication. Bind it to a private address only, for example your
 Tailscale IP: `rewind web --host $(tailscale ip -4)`.

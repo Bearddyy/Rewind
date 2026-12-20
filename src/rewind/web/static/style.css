@@ -419,6 +419,20 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
 .send, .stop { flex: none; height: calc(1.5em + 20px); } /* = a one-line #input */
 .stop { border-color: var(--accent); color: var(--accent); }
 .stop:hover { background: var(--accent); color: var(--bg); }
+#queued { max-width: 900px; margin: 0 auto 8px; display: flex; flex-direction: column; gap: 4px; }
+#queued[hidden] { display: none; }
+.queued-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 4px 8px; border: 1px dashed var(--muted); color: var(--muted);
+  font-size: 14px; min-width: 0;
+}
+.queued-row .tag { color: var(--cyan); font: 12px var(--mono); white-space: nowrap; }
+.queued-row .text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.queued-row .cancel {
+  background: none; border: 1px solid var(--accent); color: var(--accent);
+  font: 12px var(--mono); cursor: pointer; padding: 0 6px;
+}
+.queued-row .cancel:hover { background: var(--accent); color: var(--bg); }
 #attachments { display: flex; gap: 8px; flex-wrap: wrap; max-width: 900px; margin: 0 auto; }
 #attachments:not(:empty) { margin-bottom: 8px; }
 .thumb { position: relative; }
@@ -483,7 +497,7 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
   #app.drawer #sidebar { transform: none; }
   #transcript { padding: 8px 12px 20px; }
   #composer { padding-left: 10px; padding-right: 10px; }
-  .btn.send { padding: 6px 10px; }
+  .btn.send, .btn.stop { padding: 6px 10px; }
   /* narrow columns: the task is the pane's first message, so the head drops it and wraps */
   .agent-pane .head { flex-wrap: wrap; row-gap: 2px; padding: 4px 6px; }
   .agent-pane .head .id { white-space: nowrap; }

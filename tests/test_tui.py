@@ -17,12 +17,12 @@ from rewind.cli import build_parser, use_tui
 from rewind.commands import Commands
 from rewind.config import ModelProfile, Settings
 from rewind.engine import Engine, EngineConfig
-from rewind.messages import AssistantMessage, ImagePart, UserMessage
+from rewind.messages import AssistantMessage, ImagePart, UserMessage, joined_text
 from rewind.provider import Provider
 from rewind.store import SessionStore
 from rewind.tools import ToolSet
 from rewind.tui.app import RewindApp
-from rewind.tui.chrome import Chip
+from rewind.tui.chrome import CancelQueued, Chip, QueuedRow
 from rewind.tui.images import ascii_art, pasted_images
 from rewind.tui.panes import AgentPane, StopButton, Tab
 from rewind.tui.transcript import AssistantView, FoldView, LiveView, NoteView, UserView
@@ -329,7 +329,7 @@ def test_a_dropped_image_path_attaches_the_image(tmp_path: Path) -> None:
         sent = provider.requests[0].messages[-1]
         assert isinstance(sent, UserMessage)
         assert any(isinstance(p, ImagePart) for p in sent.content)
-        assert not app.attachments.paths and not app.attachments.display
+        assert not app.attachments.images and not app.attachments.display
         (art,) = app.main.query_one(UserView).previews
         assert art.plain and set(art.plain) <= set("░▒▓█\n")
 
@@ -369,3 +369,48 @@ def test_the_tui_is_only_for_an_interactive_terminal(monkeypatch: pytest.MonkeyP
     assert use_tui(args())
     assert not use_tui(args("--plain"))
     assert not use_tui(args("a", "prompt"))
+
+
+def test_enter_while_running_queues_for_the_next_step(tmp_path: Path) -> None:
+    router = Router({"go": [None, says(text="first answer"), says(text="answered the extra")]})
+    app, engine = make_app(tmp_path, router)
+
+    async def script(pilot: Pilot[None]) -> None:
+        await send(pilot, app, "go")
+        await settle(pilot, lambda: "go" in router.release)
+        await send(pilot, app, "also this")
+        await settle(pilot, lambda: bool(app.queue_box.query(QueuedRow)))
+        assert app.queue_box.display and app.composer.text == ""
+        assert app.running  # nothing was stopped
+        router.release["go"].set()
+        await settle(pilot, lambda: not app.running)
+        assert not app.queue_box.display
+        users = [joined_text(v.message.content) for v in app.main.query(UserView)]
+        assert users == ["go", "also this"]
+        replies = [v.message.content for v in app.main.query(AssistantView)]
+        assert replies[-1] == "answered the extra"
+
+    drive(app, engine, script)
+
+
+def test_cancelling_or_stopping_hands_queued_messages_back(tmp_path: Path) -> None:
+    router = Router({"go": [None, says(text="never")]})
+    app, engine = make_app(tmp_path, router)
+
+    async def script(pilot: Pilot[None]) -> None:
+        await send(pilot, app, "go")
+        await settle(pilot, lambda: "go" in router.release)
+        await send(pilot, app, "take me back")
+        await settle(pilot, lambda: bool(app.queue_box.query(QueuedRow)))
+        await pilot.click(app.queue_box.query_one(CancelQueued))
+        await settle(pilot, lambda: not engine.queued)
+        assert app.composer.text == "take me back"
+        await pilot.press("enter")  # queue it again
+        await settle(pilot, lambda: bool(engine.queued))
+        await pilot.press("escape")  # stop the turn: it comes back to the box, nothing runs
+        await settle(pilot, lambda: not app.running and app.composer.text == "take me back")
+        assert not engine.queued and not app.queue_box.display
+        await pilot.pause(0.2)
+        assert not app.running
+
+    drive(app, engine, script)

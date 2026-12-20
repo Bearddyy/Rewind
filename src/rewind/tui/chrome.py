@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -10,7 +11,7 @@ from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Horizontal
+from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static, TextArea
@@ -18,6 +19,7 @@ from textual.widgets.option_list import Option
 
 from rewind import theme
 from rewind.display import tokens
+from rewind.messages import ImagePart, UserMessage, joined_text
 from rewind.tui.images import pasted_images
 
 
@@ -199,21 +201,20 @@ class Composer(TextArea):
 
 
 class Chip(Static):
-    def __init__(self, path: Path) -> None:
-        size = path.stat().st_size
-        super().__init__(
-            Text(f"▣ {path.name} ({tokens(size)}B) ✕", style=theme.CYAN), classes="chip"
-        )
-        self.path = path
+    def __init__(self, name: str, image: ImagePart) -> None:
+        size = len(image.data) * 3 // 4
+        text = Text(f"▣ {name} ({tokens(size)}B) ✕", style=theme.CYAN)
+        super().__init__(text, classes="chip")
+        self.image = image
         self.tooltip = "click to remove"
 
     def on_click(self, event: events.Click) -> None:
         event.stop()
-        self.remove()
         bar = self.parent
+        self.remove()
         if isinstance(bar, Attachments):
-            bar.paths.remove(self.path)
-            bar.display = bool(bar.paths)
+            bar.images.remove(self.image)
+            bar.display = bool(bar.images)
 
 
 class Attachments(Horizontal):
@@ -221,23 +222,74 @@ class Attachments(Horizontal):
 
     def __init__(self) -> None:
         super().__init__(id="attachments")
-        self.paths: list[Path] = []
+        self.images: list[ImagePart] = []
 
     def on_mount(self) -> None:
         self.display = False
 
     def add(self, paths: list[Path]) -> None:
         for path in paths:
-            if path not in self.paths:
-                self.paths.append(path)
-                self.mount(Chip(path))
-        self.display = bool(self.paths)
+            self.add_image(path.name, ImagePart.from_path(path))
 
-    def take(self) -> list[Path]:
-        paths, self.paths = self.paths, []
+    def add_image(self, name: str, image: ImagePart) -> None:
+        if image not in self.images:
+            self.images.append(image)
+            self.mount(Chip(name, image))
+        self.display = True
+
+    def take(self) -> list[ImagePart]:
+        images, self.images = self.images, []
         self.remove_children()
         self.display = False
-        return paths
+        return images
+
+
+class QueueBox(Vertical):
+    """Messages sent while the agent works: they go in at its next step."""
+
+    class Cancel(Message):
+        def __init__(self, queue_id: str) -> None:
+            super().__init__()
+            self.queue_id = queue_id
+
+    def __init__(self) -> None:
+        super().__init__(id="queued")
+
+    def on_mount(self) -> None:
+        self.display = False
+
+    def show(self, messages: Sequence[tuple[str, UserMessage]]) -> None:
+        self.remove_children()
+        self.mount_all([QueuedRow(qid, message) for qid, message in messages])
+        self.display = bool(messages)
+
+
+class QueuedRow(Horizontal):
+    def __init__(self, queue_id: str, message: UserMessage) -> None:
+        super().__init__(classes="queued-row")
+        self.queue_id = queue_id
+        self.message = message
+
+    def compose(self) -> ComposeResult:
+        text = " ".join(joined_text(self.message.content).split())
+        images = sum(1 for p in self.message.content if isinstance(p, ImagePart))
+        line = Text("↳ queued  ", style=theme.CYAN)
+        line.append(text or "(image)", style=theme.MUTED)
+        if images:
+            line.append(f"  ▣ {images}", style=theme.CYAN)
+        yield Static(line, classes="queued-text")
+        yield CancelQueued(self.queue_id)
+
+
+class CancelQueued(Static):
+    def __init__(self, queue_id: str) -> None:
+        super().__init__("✕", classes="cancel")
+        self.queue_id = queue_id
+        self.tooltip = "take it back"
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self.post_message(QueueBox.Cancel(self.queue_id))
 
 
 class ModelPicker(ModalScreen[str | None]):

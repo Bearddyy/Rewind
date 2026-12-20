@@ -14,6 +14,7 @@ const state = {
   freshFold: null, // id of the fold the latest live rewind made (it glitches)
   openFolds: new Set(),
   running: false,
+  queued: [], // messages sent during a turn, waiting for its next step
   error: null,
   activeTool: null,
   live: null, // reply being streamed: {content, reasoning, tools: []}
@@ -410,7 +411,9 @@ function renderStatus() {
   } else {
     status.hidden = true;
   }
-  $("#send").hidden = state.running;
+  const send = $("#send");
+  send.textContent = state.running ? "QUEUE" : "SEND";
+  send.title = state.running ? "Goes in when the agent's current step ends (it keeps working)" : "";
   $("#stop").hidden = !state.running;
 }
 
@@ -836,6 +839,8 @@ function handle(event) {
       state.reviewing = event.reviewing;
       state.agents = new Map((event.agents || []).map((a) => [a.id, agentFrom(a)]));
       renderAgents();
+      state.queued = event.queued || [];
+      renderQueued();
       state.info = event.info;
       state.running = event.running;
       state.error = event.error;
@@ -880,6 +885,20 @@ function handle(event) {
     case "learned":
       toast(`◆ ${event.text}`);
       break;
+    case "queued":
+      state.queued = event.messages;
+      renderQueued();
+      break;
+    case "requeue": {
+      // a stopped turn hands back what it never took: edit it or send it again
+      const input = $("#input");
+      input.value = [event.text, input.value].filter((t) => t.trim()).join("\n\n");
+      state.pending.push(...event.images);
+      renderAttachments();
+      autosize();
+      toast("your queued messages are back in the box");
+      break;
+    }
     case "turn":
     case "info":
       if (event.info) {
@@ -951,7 +970,7 @@ async function send(event) {
   event?.preventDefault();
   const input = $("#input");
   const text = input.value;
-  if (state.running || (!text.trim() && !state.pending.length)) return;
+  if (!text.trim() && !state.pending.length) return; // while running, the server queues it
   if (!state.current) {
     const info = await api("POST", "/api/sessions", prefs());
     state.sessions.unshift(info);
@@ -1011,6 +1030,41 @@ async function addFiles(files) {
     }
   }
   renderAttachments();
+}
+
+function renderQueued() {
+  const box = $("#queued");
+  box.hidden = !state.queued.length;
+  box.replaceChildren(
+    ...state.queued.map((q) =>
+      el(
+        "div",
+        { class: "queued-row" },
+        el("span", { class: "tag", text: "↳ queued" }),
+        el("span", { class: "text", text: q.text || "(image)" }),
+        q.images ? el("span", { class: "tag", text: `▣ ${q.images}` }) : null,
+        el("button", {
+          type: "button",
+          class: "cancel",
+          title: "Take it back",
+          "aria-label": "Take it back",
+          text: "✕",
+          onclick: () => unqueue(q),
+        })
+      )
+    )
+  );
+}
+
+async function unqueue(q) {
+  try {
+    await api("DELETE", `/api/sessions/${state.current}/queue/${q.id}`);
+  } catch {
+    return; // it went in already
+  }
+  const input = $("#input");
+  input.value = [q.text, input.value].filter((t) => t.trim()).join("\n\n");
+  autosize();
 }
 
 function renderAttachments() {

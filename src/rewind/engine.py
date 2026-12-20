@@ -114,7 +114,14 @@ class Learned:
     text: str
 
 
-EngineEvent = ToolStarted | ToolFinished | Streaming | Reflection | Review | Learned
+@dataclass(frozen=True)
+class Queued:
+    """The user's messages waiting for the running turn's next step (after any change)."""
+
+    messages: tuple[tuple[str, UserMessage], ...]
+
+
+EngineEvent = ToolStarted | ToolFinished | Streaming | Reflection | Review | Learned | Queued
 EventListener = Callable[[EngineEvent], None]
 ProviderFactory = Callable[[ModelProfile], Provider]
 
@@ -293,6 +300,8 @@ class Engine:
         self.agent_id: str | None = None
         """This engine's sub-agent id; None for the main agent."""
         self.inbox: list[str] = []
+        self.queued: list[tuple[str, UserMessage]] = []
+        """The user's messages sent during a turn; they go in at its next step."""
         """Messages from the parent, delivered before the next request."""
         self._resume = asyncio.Event()
         self._resume.set()
@@ -419,19 +428,22 @@ class Engine:
             self._turns_unreviewed += 1
         # Only the first request answers the user; tool follow-ups, sub-agents and
         # reviews are the agent's (Copilot counts only the user's as premium requests).
-        users = from_user and self.config.depth == 0 and self.config.allowed_tools is None
+        main = self.config.depth == 0 and self.config.allowed_tools is None
         for step in range(self.config.max_steps):
             await self._resume.wait()  # paused by the parent
             self._take_notes()
+            answering = self._take_queued() or (from_user and step == 0)
             completion = await self._complete(
                 [SystemMessage(content=self.system_prompt), *self.session.messages()],
                 cap=self.config.step_thinking_cap,
                 cutoff=prompts.STEP_CUTOFF,
                 on_delta=self._emit_delta if self.config.stream and self._listeners else None,
-                initiator="user" if users and step == 0 else "agent",
+                initiator="user" if main and answering else "agent",
             )
             entry = self.session.append(completion.message, usage=completion.usage)
             if not completion.message.tool_calls:
+                if self.queued:
+                    continue  # the user wrote while this reply came: answer that in this turn
                 if await self._await_children():
                     continue  # a sub-agent waits for its own sub-agents, then carries on
                 await self._close_episode(tail=(entry,))
@@ -502,6 +514,49 @@ class Engine:
             raise
         self.agents.ingest(agent)
         return agent.result
+
+    def queue(self, message: UserMessage) -> str:
+        """Send the user's message to the running turn: it goes in at the next step
+        (after the current request and its tool calls). Returns an id for :meth:`unqueue`."""
+        queue_id = new_id()
+        self.queued.append((queue_id, message))
+        self._emit(Queued(tuple(self.queued)))
+        return queue_id
+
+    def unqueue(self, queue_id: str) -> UserMessage | None:
+        """Take back a queued message that hasn't gone in yet."""
+        for index, (qid, message) in enumerate(self.queued):
+            if qid == queue_id:
+                del self.queued[index]
+                self._emit(Queued(tuple(self.queued)))
+                return message
+        return None
+
+    def drain_queue(self) -> list[UserMessage]:
+        """Take back every queued message (a stopped turn hands them back to the user)."""
+        messages = [m for _, m in self.queued]
+        if messages:
+            self.queued = []
+            self._emit(Queued(()))
+        return messages
+
+    async def run_queued(self) -> AssistantMessage | None:
+        """Start a turn with messages queued after the last one ended."""
+        if not self.queued:
+            return None
+        _, first = self.queued.pop(0)
+        self._emit(Queued(tuple(self.queued)))
+        return await self.run(first)  # the rest go in at its first step
+
+    def _take_queued(self) -> bool:
+        if not self.queued:
+            return False
+        messages, self.queued = self.queued, []
+        for _, message in messages:
+            self.session.append(message)
+            self._turns_unreviewed += 1
+        self._emit(Queued(()))
+        return True
 
     def _take_notes(self) -> None:
         """Put the parent's messages and ended sub-agents' results into the context."""

@@ -24,6 +24,7 @@ from rewind.engine import (
     EngineConfig,
     EngineEvent,
     Learned,
+    Queued,
     Reflection,
     Review,
     Streaming,
@@ -211,7 +212,7 @@ class Printer:
                 self.prompt.set_marker("")
             case Learned(text=text):
                 self.prompt.above(theme.paint(f"◆ {text}", theme.CYAN))
-            case Review():
+            case Review() | Queued():
                 pass
             case Streaming(delta=delta):
                 if delta.kind == "text":

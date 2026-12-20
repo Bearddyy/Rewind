@@ -25,16 +25,17 @@ from rewind.agents import (
 )
 from rewind.commands import Commands, Note, error, parse_user_input
 from rewind.config import THINKING_LEVELS
-from rewind.engine import EngineEvent, Learned, Reflection, Review, Streaming
+from rewind.engine import EngineEvent, Learned, Queued, Reflection, Review, Streaming
 from rewind.history import REFLECTION_TAG, Timeline
 from rewind.learning import MODES
-from rewind.messages import AssistantMessage, ImagePart
+from rewind.messages import AssistantMessage, ImagePart, UserMessage, joined_text
 from rewind.session import Entry, MessageEntry
 from rewind.tui.chrome import (
     Attachments,
     Composer,
     DitherBar,
     ModelPicker,
+    QueueBox,
     Setting,
     Stats,
     StatusBar,
@@ -101,6 +102,7 @@ class RewindApp(App[None]):
         self.main = Transcript(splash=HINT, id="main")
         self.area = AgentsArea()
         self.attachments = Attachments()
+        self.queue_box = QueueBox()
         self.composer = Composer(self.cwd)
         self.status = StatusBar()
 
@@ -111,6 +113,7 @@ class RewindApp(App[None]):
         yield DitherBar()
         yield self.main
         yield self.area
+        yield self.queue_box
         yield self.attachments
         with Horizontal(id="composer-row"):
             yield Static(">", classes="caret")
@@ -215,6 +218,8 @@ class RewindApp(App[None]):
                 self.set_activity("")
             case Learned(text=text):
                 self.main.add_notes([Note.of(f"◆ {text}", theme.CYAN)])
+            case Queued(messages=messages):
+                self.queue_box.show(messages)
             case _:
                 pass
 
@@ -262,6 +267,7 @@ class RewindApp(App[None]):
         except asyncio.CancelledError:
             self.main.end_live()
             self.main.add_notes([Note.of("[turn interrupted]", theme.ACCENT)])
+            self.hand_back(self.engine.drain_queue())
         except Exception as exc:
             self.main.end_live()
             self.main.add_notes([error(f"{type(exc).__name__}: {exc}")])
@@ -272,9 +278,28 @@ class RewindApp(App[None]):
                 self.call_later(self.wake)
 
     def wake(self) -> None:
-        """Hand the idle main agent its sub-agents' results (a turn of its own)."""
-        if not self.running and self.engine.has_notes():
+        """Start the idle main agent on what came in: queued messages, then sub-agent results."""
+        if self.running:
+            return
+        if self.engine.queued:
+            self.start_turn(self.engine.run_queued)
+        elif self.engine.has_notes():
             self.start_turn(self.engine.run_notes)
+
+    def hand_back(self, messages: list[UserMessage]) -> None:
+        """Queued messages a stopped turn never took: back into the composer to edit or send."""
+        if not messages:
+            return
+        texts = [joined_text(m.content) for m in messages]
+        if self.composer.text.strip():
+            texts.append(self.composer.text)
+        self.composer.load_text("\n\n".join(t for t in texts if t))
+        self.composer.move_cursor(self.composer.document.end)
+        for message in messages:
+            for part in message.content:
+                if isinstance(part, ImagePart):
+                    self.attachments.add_image("image", part)
+        self.notify("Your queued messages are back in the box.")
 
     async def on_composer_submitted(self, message: Composer.Submitted) -> None:
         text = message.text.strip()
@@ -300,14 +325,13 @@ class RewindApp(App[None]):
             self.composer.clear()
             self.run_worker(self.run_command(text))
             return
-        if not text and not self.attachments.paths:
+        if not text and not self.attachments.images:
             return
-        if self.running:
-            self.notify("A turn is running: Esc interrupts it.", severity="warning")
-            return
-        images = [ImagePart.from_path(p) for p in self.attachments.take()]
-        user = parse_user_input(message.text, self.cwd, images)
+        user = parse_user_input(message.text, self.cwd, self.attachments.take())
         self.composer.clear()
+        if self.running:
+            self.engine.queue(user)  # it goes in at the turn's next step
+            return
         self.start_turn(lambda: self.engine.run(self.commands.titled(user)))
         self.refresh_chrome()
 
@@ -333,6 +357,11 @@ class RewindApp(App[None]):
                 self.run_worker(self.run_command(f"/model {model_id}"))
 
         self.push_screen(ModelPicker(options, self.commands.model), chosen)
+
+    def on_queue_box_cancel(self, message: QueueBox.Cancel) -> None:
+        taken = self.engine.unqueue(message.queue_id)
+        if taken is not None:
+            self.hand_back([taken])
 
     def on_composer_images_pasted(self, message: Composer.ImagesPasted) -> None:
         self.attachments.add(message.paths)

@@ -79,6 +79,11 @@ MarkdownTable { background: $deep; }
 .pane.glitch-b { tint: $cyan 45%; }
 
 /* composer */
+#queued { height: auto; max-height: 8; padding: 0 2; border-top: dashed $muted; }
+#queued .queued-row { height: 1; }
+#queued .queued-text { width: 1fr; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+#queued .cancel { width: 3; color: $red; text-align: center; }
+#queued .cancel:hover { background: $red; color: $blue; }
 #attachments { height: auto; padding: 0 2; }
 #attachments .chip { width: auto; margin-right: 2; }
 #attachments .chip:hover { background: $deep; }

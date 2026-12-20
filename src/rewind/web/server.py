@@ -41,6 +41,7 @@ from rewind.engine import (
     EngineEvent,
     Learned,
     ProviderFactory,
+    Queued,
     Reflection,
     Review,
     Streaming,
@@ -136,6 +137,7 @@ class Chat:
             "agents": [
                 self._agent_json(a) for a in self.engine.agents.agents.values() if not a.ingested
             ],
+            "queued": self.queued_json(),
             "error": self.error,
         }
 
@@ -238,6 +240,18 @@ class Chat:
                 self.broadcast({"type": "review", "state": state, "saved": list(saved)})
             case Learned(tool=tool, text=text):
                 self.broadcast({"type": "learned", "tool": tool, "text": text})
+            case Queued():
+                self.broadcast({"type": "queued", "messages": self.queued_json()})
+
+    def queued_json(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": queue_id,
+                "text": joined_text(message.content),
+                "images": sum(1 for p in message.content if isinstance(p, ImagePart)),
+            }
+            for queue_id, message in self.engine.queued
+        ]
 
 
 @dataclass
@@ -316,10 +330,13 @@ class ChatManager:
         return {**info.model_dump(), "running": bool(chat and chat.running)}
 
     def wake(self, chat: Chat) -> None:
-        """Hand the idle main agent its sub-agents' results (a turn of its own)."""
-        if chat.running or not chat.engine.has_notes() or chat.info.id not in self.chats:
+        """Start the idle main agent on what came in: queued messages, then sub-agent results."""
+        if chat.running or chat.info.id not in self.chats:
             return  # a running turn picks them up at its next step, or when it ends
-        self._turn(chat, chat.engine.run_notes)
+        if chat.engine.queued:
+            self._turn(chat, chat.engine.run_queued)
+        elif chat.engine.has_notes():
+            self._turn(chat, chat.engine.run_notes)
 
     async def send(self, chat: Chat, message: UserMessage) -> None:
         if not chat.info.title:
@@ -340,6 +357,20 @@ class ChatManager:
                 await run()
             except asyncio.CancelledError:
                 chat.error = "interrupted"
+                handed = chat.engine.drain_queue()  # back to the user, to edit or send
+                if handed:
+                    chat.broadcast(
+                        {
+                            "type": "requeue",
+                            "text": "\n\n".join(joined_text(m.content) for m in handed),
+                            "images": [
+                                {"media_type": p.media_type, "data": p.data}
+                                for m in handed
+                                for p in m.content
+                                if isinstance(p, ImagePart)
+                            ],
+                        }
+                    )
             except Exception as exc:
                 chat.error = f"{type(exc).__name__}: {exc}"
             finally:
@@ -486,8 +517,6 @@ def create_app(config: ServerConfig) -> Starlette:
         chat = await _chat(request)
         if isinstance(chat, Response):
             return chat
-        if chat.running:
-            return _error("a turn is already running", 409)
         try:
             body = MessageIn.model_validate(await _body(request))
         except ValidationError as exc:
@@ -495,8 +524,19 @@ def create_app(config: ServerConfig) -> Starlette:
         images = [ImagePart(media_type=i.media_type, data=i.data) for i in body.images]
         if not body.text.strip() and not images:
             return _error("empty message", 400)
-        await manager.send(chat, UserMessage.of(body.text, images))
+        message = UserMessage.of(body.text, images)
+        if chat.running:  # it goes in at the turn's next step
+            return _json({"ok": True, "queued": chat.engine.queue(message)}, 202)
+        await manager.send(chat, message)
         return _json({"ok": True}, 202)
+
+    async def cancel_queued(request: Request) -> Response:
+        chat = await _chat(request)
+        if isinstance(chat, Response):
+            return chat
+        if chat.engine.unqueue(request.path_params["queue_id"]) is None:
+            return _error("not queued (it may have gone in already)", 404)
+        return _json({"ok": True})
 
     async def interrupt(request: Request) -> Response:
         chat = await _chat(request)
@@ -570,6 +610,7 @@ def create_app(config: ServerConfig) -> Starlette:
         Route("/api/sessions/{session_id}", delete_session, methods=["DELETE"]),
         Route("/api/sessions/{session_id}/archive", archive_session, methods=["POST"]),
         Route("/api/sessions/{session_id}/messages", post_message, methods=["POST"]),
+        Route("/api/sessions/{session_id}/queue/{queue_id}", cancel_queued, methods=["DELETE"]),
         Route("/api/sessions/{session_id}/interrupt", interrupt, methods=["POST"]),
         Route("/api/sessions/{session_id}/events", events, methods=["GET"]),
         Route("/api/sessions/{session_id}/agents/{agent_id}/stop", stop_agent, methods=["POST"]),
