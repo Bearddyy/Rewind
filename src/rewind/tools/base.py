@@ -137,6 +137,8 @@ class Tool[P: ToolParams](ABC):
     params_model: ClassVar[type[ToolParams]]
     deferred: ClassVar[bool] = False
     """Deferred tools are registered and callable but not listed to the model."""
+    listed_on_rewind: ClassVar[bool] = True
+    """List this tool's removed calls in rewind notes (off for tools that leave stand-ins)."""
 
     def __init_subclass__(cls, *, register: bool = True, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)

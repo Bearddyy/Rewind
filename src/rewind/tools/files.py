@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from pathlib import Path
 
 from pydantic import Field
 
 from rewind.edits import EditError, Replacement, apply_edits
 from rewind.messages import ImagePart, TextPart, image_media_type
-from rewind.session import MessageEntry
 from rewind.tools.base import FileTouch, Tool, ToolContext, ToolParams, ToolResult
 
 READ_MAX_CHARS = 60_000
@@ -100,19 +98,6 @@ class Edit(Tool[EditParams]):
 
     def touches(self, args: EditParams) -> FileTouch | None:
         return FileTouch(args.path, writes=True)
-
-    async def rewind_note(self, removed: Sequence[MessageEntry]) -> str | None:
-        paths: dict[str, None] = {}
-        for _, args in self.calls_in(removed):
-            paths[args.path] = None
-        writer = Write()
-        for _, args in writer.calls_in(removed):
-            paths[args.path] = None
-        if not paths:
-            return None
-        return "Files edited or written in the removed part (changes are still on disk): " + (
-            ", ".join(paths)
-        )
 
 
 class WriteParams(ToolParams):

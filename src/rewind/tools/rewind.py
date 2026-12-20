@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Sequence
 from typing import Literal
@@ -16,19 +17,21 @@ from rewind.messages import (
     UserMessage,
     estimate_tokens,
     joined_text,
+    new_id,
     text_parts,
 )
-from rewind.session import MessageEntry, previous_step, step_end
+from rewind.session import Entry, MessageEntry, previous_step, step_end
 from rewind.tools.base import Tool, ToolContext, ToolParams, ToolResult, ToolSet
 
 MENU_LIMIT = 60
 SUMMARY_TAG = "rewind-summary"
 """Tag on the reply a turn-ending rewind leaves in place of the removed work."""
 MIN_PREFIX = 4
+MAX_LISTED_CALLS = 30
+REPEAT_WARNING_AT = 3
+KEY_TAG = "rewind-key:"
 TRUST_LINE = (
-    "Only your context changed: files, installs, processes and the python interpreter are as "
-    "they were. The summary above is your memory of the removed part; trust it and carry on "
-    "without re-checking unless something new contradicts it."
+    "Only context changed. Trust the summary; don't redo the work unless something contradicts it."
 )
 
 
@@ -36,27 +39,24 @@ class RewindParams(ToolParams):
     to: str | None = Field(
         default=None,
         description=(
-            "Where to go back to. A point id from the list (it stays; everything after it is "
-            "removed); 'drop_work' to remove all work since the user's last message; "
-            "'drop_last' to remove the previous tool step; 'trim_last' to keep the previous "
-            "step's call but replace its output with your summary. Omit to list points."
+            "Point id (it stays; everything after it goes), 'drop_work' (everything after the "
+            "user's latest message), 'drop_last' (your previous tool step), 'trim_last' (the "
+            "previous step's output only) or 'list_all'. Omit to list points."
         ),
     )
     then: Literal["auto", "stop", "continue"] = Field(
         default="auto",
         description=(
-            "After rewinding: 'stop' ends your turn (nothing more to do), 'continue' keeps "
-            "working. 'auto' stops when the rewind goes back past the message that started "
-            "this turn, otherwise continues."
+            "'stop' ends your turn and the summary becomes your reply. 'continue' carries on. "
+            "'auto' stops if you went back past the user's latest message."
         ),
     )
     summary: str | None = Field(
         default=None,
         description=(
-            "Required unless listing. Your only memory of what is removed: what was done and "
-            "learned, exact facts you will need (paths, names, errors), changes made on disk "
-            "or in the environment, what the user asked that still matters, next steps. For "
-            "trim_last a few words are enough, e.g. 'succeeded'."
+            "Required unless listing. Your only memory of what goes. Terse: results, facts you "
+            "will need, what the user still wants. Your tool calls are listed for you; their "
+            "results are not. For trim_last a word will do, e.g. 'ok'."
         ),
     )
 
@@ -64,11 +64,11 @@ class RewindParams(ToolParams):
 class Rewind(Tool[RewindParams]):
     name = "rewind"
     description = (
-        "Remove finished work, detours or output you no longer need from your own context, "
-        "leaving your summary in its place. rewind() lists points; rewind(to=ID, summary=...) "
-        "keeps that point and removes everything after it; drop_work and drop_last are one-call "
-        "forms. Call these alone. trim_last replaces the previous step's output with your "
-        "summary and may be called alongside your next tool call."
+        "Edit your context: keep a point, remove everything after it (your work, your replies, "
+        "user messages) and leave your summary in its place. rewind() lists points; "
+        "rewind(to=ID, summary=...) goes back to one. drop_work and drop_last need no listing. "
+        "Call these alone. trim_last swaps the previous step's output for the summary and may "
+        "go with your next call. Only context changes; files and processes stay as they are."
     )
 
     async def run(self, args: RewindParams, ctx: ToolContext) -> ToolResult:
@@ -105,6 +105,7 @@ class Rewind(Tool[RewindParams]):
                 to=to,
                 stop=stop,
                 content=ctx.step_message.content,
+                log=ctx.session.entries,
             )
             ctx.session.cut(removed[0].id, replacement, reason=f"rewind:{to}")
 
@@ -189,12 +190,14 @@ async def rewound_step(
     to: str,
     stop: bool,
     content: str = "",
+    log: Sequence[Entry] = (),
 ) -> list[Message | MessageEntry]:
     """What replaces ``removed`` (and the rewinding step itself).
 
-    The note is written in code: size removed, plus a line from each tool about
-    what it did in the removed part (files edited, commands run, ...). Tools may
-    also leave stand-ins, e.g. one python call holding all the code that ran.
+    The note is written in code: size removed, the tool calls removed (their
+    results are what the summary stands for), any line a tool adds, and a
+    warning if the same step keeps being rewound. Tools may also leave
+    stand-ins, e.g. one python call holding all the code that ran.
 
     A rewind that ends the turn becomes a plain reply holding the summary, as if
     the agent had answered that way straight off. One that carries on keeps a
@@ -208,24 +211,81 @@ async def rewound_step(
             notes.append(note)
         stand_ins.extend(await tool.rewind_replacement(removed))
     size = (
-        f"removed {len(removed)} message(s), about "
-        f"{sum(estimate_tokens(e.message) for e in removed)} tokens"
+        f"removed {len(removed)} message(s), ~{sum(estimate_tokens(e.message) for e in removed)} "
+        "tokens"
     )
+    calls = listed_calls(tools, removed)
+    if calls:
+        notes.insert(0, "Calls removed (results gone, effects remain): " + calls)
+    key = _step_key(removed)
+    tags: tuple[str, ...] = (f"{KEY_TAG}{key}",) if key else ()
+    repeats = 1 + _count_tag(log, tags[0]) if tags else 1
+    if repeats >= REPEAT_WARNING_AT:
+        notes.append(
+            f"Warning: you have rewound this same step {repeats} times. Don't repeat it unless "
+            "something has changed."
+        )
     if stop:
         engine_line = "\n".join([f"[Rewind. {size}.]", *notes])
         reply = AssistantMessage(content=f"{summary}\n\n{engine_line}")
-        return [*stand_ins, MessageEntry(id=step.id, message=reply, tags=(SUMMARY_TAG,))]
+        return [*stand_ins, MessageEntry(id=step.id, message=reply, tags=(SUMMARY_TAG, *tags))]
     short_call = ToolCall(id=call.id, name=call.name, arguments=json.dumps({"to": to}))
     kept_step = MessageEntry(
         id=step.id,
         message=AssistantMessage(content=content, tool_calls=(short_call,)),
         tags=step.tags,
     )
-    lines = [f"Rewound: {size}.", f"Summary: {summary}", *notes, TRUST_LINE]
+    lines = [
+        f"You rewound: {size}. Not a message from the user; the summary is yours.",
+        f"Summary: {summary}",
+        *notes,
+        TRUST_LINE,
+    ]
     note_message = ToolMessage(
         tool_call_id=call.id, name=call.name, content=text_parts("\n".join(lines))
     )
-    return [*stand_ins, kept_step, note_message]
+    note_entry = MessageEntry(id=new_id(), message=note_message, tags=("synthetic", *tags))
+    return [*stand_ins, kept_step, note_entry]
+
+
+def listed_calls(tools: ToolSet, removed: Sequence[MessageEntry]) -> str:
+    """The removed tool calls in short form, for the note. Failed and rewind calls are left out."""
+    shown: list[str] = []
+    for entry in removed:
+        message = entry.message
+        if not isinstance(message, AssistantMessage) or "invalid" in entry.tags:
+            continue
+        for call in message.tool_calls:
+            tool = tools.get(call.name)
+            if tool is None or call.name == "rewind" or not tool.listed_on_rewind:
+                continue
+            described = _describe_call(call)
+            if not shown or shown[-1] != described:
+                shown.append(described)
+    if len(shown) > MAX_LISTED_CALLS:
+        more = len(shown) - MAX_LISTED_CALLS
+        shown = [*shown[:MAX_LISTED_CALLS], f"+{more} more"]
+    return "; ".join(shown)
+
+
+def _step_key(removed: Sequence[MessageEntry]) -> str:
+    """Identifies "the same work again": the first removed step's calls."""
+    for entry in removed:
+        message = entry.message
+        if isinstance(message, AssistantMessage) and message.tool_calls:
+            if all(c.name == "rewind" for c in message.tool_calls):
+                continue
+            described = "; ".join(_describe_call(c) for c in message.tool_calls)
+            return hashlib.sha1(described.encode()).hexdigest()[:12]
+    return ""
+
+
+def _count_tag(log: Sequence[Entry], tag: str) -> int:
+    count = 0
+    for entry in log:
+        entries = (entry,) if isinstance(entry, MessageEntry) else entry.replacement
+        count += sum(1 for e in entries if tag in e.tags)
+    return count
 
 
 def resolve_target(to: str, view: Sequence[MessageEntry], current: int) -> int | str:

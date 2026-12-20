@@ -167,6 +167,7 @@ class PythonParams(ToolParams):
 
 class Python(Tool[PythonParams]):
     name = "python"
+    listed_on_rewind = False
     description = (
         "Run Python in a persistent interpreter, like a notebook cell. It has its own "
         "environment, separate from the harness. Install packages with "

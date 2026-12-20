@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 from pydantic import Field
 
 from rewind.output import clip_output
-from rewind.session import MessageEntry
 from rewind.tools.base import Tool, ToolContext, ToolParams, ToolResult
 
 
@@ -34,11 +31,3 @@ class Bash(Tool[BashParams]):
             footer = "" if text else "[no output]"
         body = "\n".join(part for part in (text, footer) if part)
         return ToolResult.text(body, is_error=result.timed_out or bool(result.exit_code))
-
-    async def rewind_note(self, removed: Sequence[MessageEntry]) -> str | None:
-        commands = [args.command for _, args in self.calls_in(removed)]
-        if not commands:
-            return None
-        shown = "; ".join(c if len(c) <= 80 else c[:77] + "..." for c in commands[:5])
-        more = f" (+{len(commands) - 5} more)" if len(commands) > 5 else ""
-        return f"Bash commands run in the removed part (their effects remain): {shown}{more}"

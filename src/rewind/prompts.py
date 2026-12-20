@@ -28,17 +28,22 @@ context automatically.
 """
 
 _REWIND = """\
-# Keeping your context clean with rewind
-Your context is your working memory; keep only what you still need.
-- When tool output was only needed to check something (a build that succeeded, a listing \
-you have used), call rewind(to="trim_last", summary="<what mattered, e.g. succeeded>") \
-in the same response as your next tool call. The call stays; the output is replaced by your \
-summary.
-- When a sub-task or a detour is finished, call rewind alone: drop_work, drop_last, or \
-rewind() to list points and then rewind(to=ID, summary=...). The summary is your only \
-memory of what you remove: include what was done and learned, exact facts you need later, \
-what changed on disk or in the environment, and next steps.
-- Rewinding never undoes changes to files, packages or processes.
+# Rewind
+Your context is the conversation. rewind edits it, and you run it.
+- rewind keeps the point you pick and removes everything after it: thinking, tool calls and \
+results, replies, user messages. Your summary takes its place. Nothing else survives.
+- The summary is all you keep. Make it terse; every word earns its keep. Results, answers, \
+facts you will need, what the user still wants. Keep exact text only where it matters. \
+Your tool calls are listed for you, not their results, so don't repeat them.
+- Before replying, ask: can I say what this work produced in a line or two? If so, rewind \
+past it (drop_work), unless you need exact text from it. Same for finished detours and dead \
+ends.
+- Output you only needed to check: rewind(to="trim_last", summary="ok") with your next call.
+- User asks to go back, undo or forget: rewind() lists points, then rewind(to=ID, \
+summary=...). The point stays; to drop it too, pick the one above.
+- Rewinding past the user's latest message, or then="stop", ends your turn. The summary is \
+your reply.
+- Files, packages and processes are untouched.
 """
 
 _FOOTER = "Be direct and concise with the user.\n"
@@ -50,16 +55,10 @@ PLAIN = "\n".join([_HEADER, _TOOLS, _FOOTER])
 """Baseline prompt without rewind features (for evals)."""
 
 REFLECT = """\
-[Rewind. engine, not the user] Your reply has been sent and the turn is over. Before the \
-user's next message, you may rewind your context.
-Rewinding keeps the point you choose and replaces everything after it (thinking, tool \
-calls and their output, replies) with your summary, which then stands as your reply. So \
-the summary must hold what the user was told and anything you will need later: answers, \
-what changed on disk or in the environment, key findings. It can be one line, e.g. "The \
-answer is 48."
-- To rewind, call rewind with a point from the list below ("drop_work" is everything \
-after the user's last message) and the summary.
-- If you still need the detail, answer just "no".
+[Rewind. engine, not the user] Turn over, reply sent. Rewind it before the next message? \
+The usual rules: everything after the point goes, and the terse summary becomes your reply. \
+Keep what the user may want again.
+To rewind: call rewind with a point below, or drop_work. To keep it: answer "no".
 
 {points}
 """

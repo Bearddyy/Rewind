@@ -50,10 +50,13 @@ from rewind.tools.base import (
 )
 
 INVALID_TAG = "invalid"
-TRIM_HINT = (
-    '\n[rewind] If you do not need this output, add rewind(to="trim_last", summary="...") '
-    "to your next response."
+TRIM_HINT = '\n[rewind] Not needed? rewind(to="trim_last", summary="ok") with your next call.'
+ERROR_HINT = "\n[rewind] If fixing this turns into a detour, rewind past it once it works."
+WORK_HINT = (
+    "\n[rewind] ~{size} tokens of work since the user's message or your last rewind. If some "
+    "of it is done and fits in a line, rewind past it."
 )
+NUDGE = "\n[rewind] {context} context ({size} this turn). Consider rewinding."
 
 
 @dataclass(frozen=True)
@@ -105,6 +108,13 @@ class EngineConfig:
     collapse_failed_calls: bool = True
     collapse_edit_episodes: bool = True
     trim_hints: bool = True
+    """Hint after large output (``trim_hint_chars`` / ``trim_hint_lines``)."""
+    error_hints: bool = True
+    """Hint after a failed tool call, once per user message."""
+    work_hint_tokens: int = 3000
+    """Hint each time work since the user's message or the last rewind grows by this. 0: off."""
+    rewind_nudge: bool = False
+    """A short context-size nudge after every tool step instead of the work hint."""
     stream: bool = True
     """Stream replies when something is subscribed to the engine's events."""
     reflect: bool = True
@@ -215,6 +225,7 @@ class Engine:
         self._children: list[Engine] = []
         self._reflection: asyncio.Task[None] | None = None
         self.end_turn_requested = False
+        self._error_hinted = False  # the failed-call hint goes out once per user message
         if self.session.path is not None:
             self.data_dir = self.session.path.with_suffix("")
         else:
@@ -244,6 +255,7 @@ class Engine:
         await self._close_episode(tail=())
         user_entry = self.session.append(user)
         self.end_turn_requested = False
+        self._error_hinted = False
         for _ in range(self.config.max_steps):
             completion = await self.provider.complete(
                 CompletionRequest(
@@ -406,7 +418,7 @@ class Engine:
             return False
         removed = list(view[cut:turn_end])
         replacement = await rewind_tool.rewound_step(
-            self.tools, removed, answer, call, summary, to=to, stop=True
+            self.tools, removed, answer, call, summary, to=to, stop=True, log=self.session.entries
         )
         self.session.cut(removed[0].id, replacement, reason="rewind:reflect")
         return True
@@ -441,15 +453,18 @@ class Engine:
 
         actions: list[StepAction] = []
         logged: set[str] = set()
+        work_before = self._work_since_rewind(before=entry.id)
         try:
-            for item in prepared:
+            for index, item in enumerate(prepared):
                 for listener in self._listeners:
                     listener(ToolStarted(item.call))
                 result = await self._execute(item, _StepContext(self, entry, item.call, actions))
                 tool_message = ToolMessage(
                     tool_call_id=item.call.id,
                     name=item.call.name,
-                    content=self._with_hints(item, result),
+                    content=self._with_hints(
+                        item, result, last=index == len(prepared) - 1, work_before=work_before
+                    ),
                     is_error=result.is_error,
                 )
                 self.session.append(tool_message, tags=(INVALID_TAG,) if item.error else ())
@@ -487,16 +502,72 @@ class Engine:
         except Exception as exc:
             return ToolResult.error(f"{item.call.name} failed: {type(exc).__name__}: {exc}")
 
-    def _with_hints(self, item: _Prepared, result: ToolResult) -> tuple[ContentPart, ...]:
-        if not self.config.trim_hints or item.call.name == "rewind" or item.error is not None:
+    def _with_hints(
+        self, item: _Prepared, result: ToolResult, *, last: bool, work_before: int
+    ) -> tuple[ContentPart, ...]:
+        """Add at most one rewind hint to a tool result (ported from rewind-pi).
+
+        A failed call gets the detour hint (once per user message), large output
+        the trim hint; otherwise the step's last result may get the work hint,
+        each time the work since the user's message or the last rewind passes
+        another ``work_hint_tokens`` (or, with ``rewind_nudge``, a size line).
+        """
+        config = self.config
+        if self.tools.get("rewind") is None or item.call.name == "rewind" or item.error:
             return result.content
+        hint = ""
         text = joined_text(result.content)
-        if (
-            len(text) < self.config.trim_hint_chars
-            and text.count("\n") < self.config.trim_hint_lines
+        if result.is_error and config.error_hints and not self._error_hinted:
+            self._error_hinted = True
+            hint = ERROR_HINT
+        elif config.trim_hints and (
+            len(text) >= config.trim_hint_chars or text.count("\n") >= config.trim_hint_lines
         ):
-            return result.content
-        return (*result.content, TextPart(text=TRIM_HINT))
+            hint = TRIM_HINT
+        elif last:
+            work = self._work_since_rewind() + estimate_tokens(
+                ToolMessage(tool_call_id=item.call.id, name=item.call.name, content=result.content)
+            )
+            if config.rewind_nudge:
+                hint = NUDGE.format(context=_human(self._context_size()), size=_human(work))
+            elif config.work_hint_tokens > 0 and (
+                work // config.work_hint_tokens > work_before // config.work_hint_tokens
+            ):
+                hint = WORK_HINT.format(size=_human(work))
+        return (*result.content, TextPart(text=hint)) if hint else result.content
+
+    def _work_since_rewind(self, before: str | None = None) -> int:
+        """Estimated tokens after the user's latest message or the latest rewind.
+
+        With ``before``, count only up to (not including) that entry.
+        """
+        view = self.session.view
+        end = self.session.index(before) if before is not None else len(view)
+        start = 0
+        for index in range(end - 1, -1, -1):
+            entry = view[index]
+            message = entry.message
+            rewound = rewind_tool.SUMMARY_TAG in entry.tags or (
+                isinstance(message, ToolMessage)
+                and message.name == "rewind"
+                and "synthetic" in entry.tags
+            )
+            if (isinstance(message, UserMessage) and REFLECTION_TAG not in entry.tags) or rewound:
+                start = index + 1
+                break
+        return sum(estimate_tokens(e.message) for e in view[start:end])
+
+    def _context_size(self) -> int:
+        """Prompt tokens of the last request, plus an estimate of what came after it."""
+        view = self.session.view
+        for index in range(len(view) - 1, -1, -1):
+            usage = view[index].usage
+            if usage is not None and usage.prompt_tokens:
+                tail = view[index:]
+                return usage.prompt_tokens + sum(estimate_tokens(e.message) for e in tail)
+        return estimate_tokens(SystemMessage(content=self.system_prompt)) + sum(
+            estimate_tokens(e.message) for e in view
+        )
 
     def _drop_failed_attempts(self, entry: MessageEntry) -> None:
         """Remove failed attempts that ``entry``'s step corrects.
@@ -564,3 +635,7 @@ class Engine:
         if replacement is None:
             return
         self.session.cut(episode.start_id, [*replacement, *tail], reason="edit-episode")
+
+
+def _human(tokens: int) -> str:
+    return f"{tokens / 1000:.1f}k" if tokens >= 1000 else str(tokens)
