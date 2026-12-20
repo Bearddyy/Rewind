@@ -75,6 +75,12 @@ REFLECT_CUTOFF = (
 )
 """Appended to the check's thinking when it is cut off at ``reflect_thinking_cap``."""
 
+REFLECT_KEEP_REPLY = (
+    "keep_reply is required here: true keeps your reply's text after the summary, false "
+    "replaces it. Call rewind again with it, or say no."
+)
+"""Sent back once when the check's rewind call leaves keep_reply out."""
+
 STEP_CUTOFF = "[Thinking limit reached. Answer now: make your tool call, or reply.]"
 """Appended to thinking cut off at ``step_thinking_cap`` (the review uses this)."""
 

@@ -299,12 +299,30 @@ def test_reflection_can_keep_the_reply_after_the_summary(tmp_path: Path) -> None
     assert "Summary: Counted with seq." in tool_text(messages[2])
 
 
-def test_reflection_without_keep_reply_is_declined(tmp_path: Path) -> None:
+def test_reflection_without_keep_reply_gets_one_more_go(tmp_path: Path) -> None:
+    engine, provider = reflecting(
+        tmp_path,
+        [
+            says(call("bash", command="true")),
+            says(text="Done."),
+            says(call("rewind", to="drop_work", summary="Did it.")),
+            says(call("rewind", to="drop_work", summary="Did it.", keep_reply=True)),
+        ],
+    )
+    turn_then_settle(engine)
+    retry = provider.requests[-1].messages[-1]
+    assert "keep_reply is required" in tool_text(retry)
+    assert shape(engine.session.messages()) == ["U", "A:rewind", "T:rewind", "A"]
+    assert last_reply(engine).content == "Done."
+
+
+def test_reflection_without_keep_reply_twice_is_declined(tmp_path: Path) -> None:
     engine, _ = reflecting(
         tmp_path,
         [
             says(call("bash", command="true")),
             says(text="Done."),
+            says(call("rewind", to="drop_work", summary="Did it.")),
             says(call("rewind", to="drop_work", summary="Did it.")),
         ],
     )

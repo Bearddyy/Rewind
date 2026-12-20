@@ -548,6 +548,21 @@ class Engine:
             answer = session.append(
                 completion.message, usage=completion.usage, tags=(REFLECTION_TAG,)
             )
+            if missing := self._missing_keep_reply(completion.message):
+                # Only the check takes keep_reply, so forgetting it is easy: one more go.
+                session.append(
+                    ToolMessage(
+                        tool_call_id=missing.id,
+                        name=missing.name,
+                        content=(TextPart(text=prompts.REFLECT_KEEP_REPLY),),
+                        is_error=True,
+                    ),
+                    tags=(REFLECTION_TAG,),
+                )
+                completion = await self._reflection_answer()
+                answer = session.append(
+                    completion.message, usage=completion.usage, tags=(REFLECTION_TAG,)
+                )
             if await self._apply_reflection(answer, reply_id):
                 outcome = "applied"
         except asyncio.CancelledError:
@@ -616,6 +631,21 @@ class Engine:
             update={"reasoning": f"{thinking}\n{forced.message.reasoning or ''}".rstrip()}
         )
         return replace(forced, message=message)
+
+    def _missing_keep_reply(self, message: AssistantMessage) -> ToolCall | None:
+        """The check's rewind call, if it is otherwise usable but lacks keep_reply."""
+        tool = self.tools.get("rewind")
+        if tool is None or len(message.tool_calls) != 1:
+            return None
+        call = message.tool_calls[0]
+        if call.name != "rewind":
+            return None
+        try:
+            args = tool.parse(call.arguments)
+        except ToolArgumentError:
+            return None
+        assert isinstance(args, rewind_tool.RewindParams)
+        return call if args.keep_reply is None else None
 
     def _reflect_size(self, message: Message) -> int:
         size = estimate_tokens(message)
