@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import datetime
 import json
+import os
 import signal
 import sys
 from dataclasses import replace
 from pathlib import Path
 
 from rewind import theme
-from rewind.config import Settings
+from rewind.config import ModelProfile, Settings
 from rewind.engine import Engine, EngineConfig, EngineEvent, ToolFinished, ToolStarted
 from rewind.messages import (
     AssistantMessage,
@@ -21,10 +21,10 @@ from rewind.messages import (
     UserMessage,
     image_media_type,
     joined_text,
-    new_id,
 )
 from rewind.plugins import load_plugins
-from rewind.session import CutEntry, Entry, MessageEntry, Session
+from rewind.session import CutEntry, Entry, MessageEntry
+from rewind.store import SessionInfo, SessionLocked, SessionStore
 
 
 def out(text: str = "") -> None:
@@ -93,29 +93,97 @@ def parse_user_input(text: str, cwd: Path) -> UserMessage:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="rewind", description="Rewind. agent harness")
+    parser = argparse.ArgumentParser(
+        prog="rewind",
+        description="Rewind. agent harness. `rewind web --help` for the web app.",
+    )
     parser.add_argument("prompt", nargs="*", help="run this prompt and exit")
     parser.add_argument("--model", help="model id (default $REWIND_MODEL)")
     parser.add_argument("--base-url", help="OpenAI-compatible base URL (default $REWIND_BASE_URL)")
-    parser.add_argument("--cwd", type=Path, default=Path.cwd(), help="working directory")
-    parser.add_argument("--resume", type=Path, help="session .jsonl file to continue")
+    parser.add_argument("--cwd", type=Path, help="working directory (default: current)")
+    parser.add_argument(
+        "--resume",
+        nargs="?",
+        const="latest",
+        metavar="ID",
+        help="continue a session: an id, an id prefix, or nothing for the latest",
+    )
+    parser.add_argument("--sessions", action="store_true", help="list sessions and exit")
     return parser
 
 
-async def amain(args: argparse.Namespace) -> int:
-    settings = Settings.from_env()
+def build_web_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="rewind web", description="Rewind. web app")
+    parser.add_argument("--host", default="127.0.0.1", help="bind address (0.0.0.0 for tailnet)")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--cwd", type=Path, default=Path.cwd(), help="default folder for new chats")
+    parser.add_argument("--model", help="model id (default $REWIND_MODEL)")
+    parser.add_argument("--base-url", help="OpenAI-compatible base URL (default $REWIND_BASE_URL)")
+    return parser
+
+
+def _profile(settings: Settings, args: argparse.Namespace) -> ModelProfile:
     main = settings.main
     if args.model:
         main = replace(main, model=args.model)
     if args.base_url:
         main = replace(main, base_url=args.base_url)
-    cwd: Path = args.cwd.resolve()
-    load_plugins(cwd)
+    return main
+
+
+def list_sessions(store: SessionStore) -> None:
+    for info in store.list()[:50]:
+        out(f"{info.id}  {info.updated[:16].replace('T', ' ')}  {info.title or 'untitled'}")
+        out(theme.paint(f"    {info.cwd}", theme.MUTED))
+
+
+async def amain(args: argparse.Namespace) -> int:
+    settings = Settings.from_env()
+    main = _profile(settings, args)
+    store = SessionStore(settings.data_dir)
+    if args.sessions:
+        list_sessions(store)
+        return 0
     if args.resume:
-        session = Session.load(args.resume)
+        try:
+            info = store.find(args.resume)
+        except KeyError as exc:
+            out(theme.paint(f"[error] {exc.args[0]}", theme.ACCENT_INK))
+            return 1
+        cwd: Path = (args.cwd or Path(info.cwd)).resolve()
     else:
-        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        session = Session(settings.data_dir / "sessions" / f"{stamp}-{new_id()}.jsonl")
+        cwd = (args.cwd or Path.cwd()).resolve()
+        info = store.create(cwd)
+    try:
+        lock = store.hold(info.id)
+    except SessionLocked as exc:
+        out(theme.paint(f"[error] {exc}", theme.ACCENT_INK))
+        return 1
+    try:
+        return await _session_main(args, store, info, cwd, main, settings)
+    finally:
+        os.close(lock)
+
+
+async def _session_main(
+    args: argparse.Namespace,
+    store: SessionStore,
+    info: SessionInfo,
+    cwd: Path,
+    main: ModelProfile,
+    settings: Settings,
+) -> int:
+    load_plugins(cwd)
+    session = store.open(info)
+
+    def titled(message: UserMessage) -> UserMessage:
+        nonlocal info
+        if not info.title:
+            text = " ".join(joined_text(message.content).split()) or "Image"
+            info = info.model_copy(update={"title": text[:60]})
+        info = store.touch(info)
+        return message
+
     engine = Engine(
         EngineConfig(model=main, cwd=cwd, home=settings.data_dir, profiles=settings.profiles),
         session=session,
@@ -125,11 +193,13 @@ async def amain(args: argparse.Namespace) -> int:
     engine.subscribe(printer.on_event)
     try:
         if args.prompt:
-            await engine.run(parse_user_input(" ".join(args.prompt), cwd))
+            await engine.run(titled(parse_user_input(" ".join(args.prompt), cwd)))
             return 0
         out(theme.banner())
         out(theme.paint(f"model {main.model} @ {main.base_url}", theme.MUTED))
-        out(theme.paint(f"cwd {cwd}   session {session.path}", theme.MUTED))
+        out(theme.paint(f"cwd {cwd}   session {info.id}", theme.MUTED))
+        if session.view:
+            out(theme.paint(f"resumed: {len(session.view)} messages in context", theme.CYAN))
         out(
             theme.paint(
                 "@file.png attaches an image · /exit or Ctrl+D quits · Ctrl+C interrupts a turn",
@@ -156,7 +226,7 @@ async def amain(args: argparse.Namespace) -> int:
                 continue
             if line.strip() in ("/exit", "/quit"):
                 return 0
-            task = asyncio.create_task(engine.run(parse_user_input(line, cwd)))
+            task = asyncio.create_task(engine.run(titled(parse_user_input(line, cwd))))
             current[:] = [task]
             try:
                 await task
@@ -174,12 +244,29 @@ async def amain(args: argparse.Namespace) -> int:
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["web"]:
+        web_main(build_web_parser().parse_args(sys.argv[2:]))
+        return
     args = build_parser().parse_args()
     try:
         sys.exit(asyncio.run(amain(args)))
     except KeyboardInterrupt:
         sys.stdout.write(theme.reset() + "\n")
         sys.exit(130)
+
+
+def web_main(args: argparse.Namespace) -> None:
+    from rewind.web.server import ServerConfig, serve
+
+    settings = Settings.from_env()
+    config = ServerConfig(
+        settings=settings, default_cwd=args.cwd.resolve(), model=_profile(settings, args)
+    )
+    print(theme.banner())
+    print(f"Rewind. web on http://{args.host}:{args.port}  (model {config.model.model})")
+    if args.host in ("127.0.0.1", "localhost"):
+        print("Only reachable from this machine; use --host 0.0.0.0 to reach it over Tailscale.")
+    serve(config, args.host, args.port)
 
 
 if __name__ == "__main__":

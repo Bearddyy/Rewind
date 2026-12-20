@@ -3,8 +3,9 @@
 While the model works on one file, failed edits, re-reads and fix-up edits pile
 up in context, and its picture of the file goes stale. When it moves on (another
 file, any other tool, or a reply), the whole run is replaced by one canonical
-edit computed from the file before and after (plus a read of the final file if
-the run included a read), as if the model had made the right edit first time.
+edit computed from the file before and after, as if the model had made the right
+edit first time. If the run read the whole file, a read of the final file follows;
+after partial reads the edit's own text already shows the changed region.
 """
 
 from __future__ import annotations
@@ -44,14 +45,15 @@ class Episode:
     display: str
     start_id: str
     before: Snapshot
-    read: bool = False
+    read_whole: bool = False
+    """The model read the whole file during the episode."""
     wrote: bool = False
 
-    def record(self, writes: bool) -> None:
+    def record(self, writes: bool, whole: bool = True) -> None:
         if writes:
             self.wrote = True
-        else:
-            self.read = True
+        elif whole:
+            self.read_whole = True
 
 
 def collapse(episode: Episode) -> list[Message] | None:
@@ -88,7 +90,7 @@ def collapse(episode: Episode) -> list[Message] | None:
         AssistantMessage(tool_calls=(call,)),
         ToolMessage(tool_call_id=call.id, name=call.name, content=text_parts(result)),
     ]
-    if episode.read and len(final) <= READ_MAX_CHARS:
+    if episode.read_whole and len(final) <= READ_MAX_CHARS:
         read = ToolCall.make("read", ReadParams(path=episode.display))
         messages += [
             AssistantMessage(tool_calls=(read,)),

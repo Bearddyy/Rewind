@@ -61,6 +61,8 @@ class FileTouch:
 
     path: str
     writes: bool
+    whole: bool = True
+    """For reads: whether the whole file was read (not a line range)."""
 
 
 StepAction = Callable[[], Awaitable[None]]

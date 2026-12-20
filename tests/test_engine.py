@@ -244,10 +244,22 @@ def test_retry_keeps_its_text_and_reasoning(tmp_path: Path) -> None:
     retry = A(content="Fixing the argument.", reasoning="wrong key", tool_calls=(
         call("bash", command="echo hi"),
     ))  # fmt: skip
-    engine, _ = make_engine(
-        tmp_path, [says(call("bash", cmd="echo hi")), retry, says(text="ok")]
-    )
+    engine, _ = make_engine(tmp_path, [says(call("bash", cmd="echo hi")), retry, says(text="ok")])
     run(engine.run("x"))
     messages = engine.session.messages()
     assert shape(messages) == ["U", "A:bash", "T:bash", "A"]
     assert messages[1] == retry
+
+
+def test_partial_read_episode_does_not_add_a_whole_file_read(tmp_path: Path) -> None:
+    (tmp_path / "big.py").write_text(PADDING * 10 + "x = 1\n")
+    engine, _ = make_engine(
+        tmp_path,
+        [
+            says(call("read", path="big.py", start_line=200)),
+            says(call("edit", path="big.py", edits=[{"old": "x = 1", "new": "x = 2"}])),
+            says(text="done"),
+        ],
+    )
+    run(engine.run("set x to 2"))
+    assert shape(engine.session.messages()) == ["U", "A:edit", "T:edit", "A"]

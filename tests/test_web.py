@@ -1,0 +1,85 @@
+# Starlette's TestClient is untyped with the httpx backend.
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+import asyncio
+from pathlib import Path
+
+import pytest
+from helpers import FakeProvider, call, says
+from starlette.testclient import TestClient
+
+from rewind.config import ModelProfile, Settings
+from rewind.provider import Provider
+from rewind.store import SessionLocked, SessionStore
+from rewind.web.server import ChatManager, ServerConfig, create_app
+
+
+def config(tmp_path: Path, provider: FakeProvider) -> ServerConfig:
+    profile = ModelProfile("main", "http://unused", "fake")
+
+    def factory(_: ModelProfile) -> Provider:
+        return provider
+
+    return ServerConfig(
+        settings=Settings(profiles={"main": profile}, data_dir=tmp_path / "data"),
+        default_cwd=tmp_path,
+        model=profile,
+        provider_factory=factory,
+    )
+
+
+def test_rest_lifecycle(tmp_path: Path) -> None:
+    app = create_app(config(tmp_path, FakeProvider([])))
+    with TestClient(app) as client:
+        assert client.get("/").status_code == 200
+        assert client.get("/sw.js").headers["service-worker-allowed"] == "/"
+        assert client.get("/manifest.webmanifest").json()["short_name"] == "Rewind."
+        created = client.post("/api/sessions", json={}).json()
+        assert created["cwd"] == str(tmp_path.resolve())
+        assert client.post("/api/sessions", json={"cwd": "/nope/missing"}).status_code == 400
+        renamed = client.patch(f"/api/sessions/{created['id']}", json={"title": "hello"}).json()
+        assert renamed["title"] == "hello"
+        listed = client.get("/api/sessions").json()["sessions"]
+        assert [s["id"] for s in listed] == [created["id"]]
+        assert client.post(f"/api/sessions/{created['id']}/messages", json={}).status_code == 400
+        assert client.delete(f"/api/sessions/{created['id']}").status_code == 200
+        assert client.get("/api/sessions").json()["sessions"] == []
+        assert (tmp_path / "data" / "sessions" / "archive" / f"{created['id']}.meta.json").exists()
+
+
+def test_chat_turn_titles_and_locks(tmp_path: Path) -> None:
+    provider = FakeProvider([says(call("bash", command="echo hi")), says(text="said hi")])
+    manager = ChatManager(config(tmp_path, provider))
+
+    async def go() -> None:
+        info = manager.store.create(tmp_path)
+        chat = await manager.open(info.id)
+        queue: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        chat.queues.add(queue)
+        from rewind.messages import UserMessage
+
+        await manager.send(chat, UserMessage.of("please say hi to everyone"))
+        assert chat.task is not None
+        await chat.task
+        kinds: list[object] = []
+        while not queue.empty():
+            kinds.append((await queue.get())["type"])
+        assert kinds[0] == "turn" and kinds[-1] == "turn"
+        assert "tool_started" in kinds and kinds.count("entry") == 4
+        assert chat.info.title == "please say hi to everyone"
+        assert manager.store.get(info.id).title == "please say hi to everyone"
+        # Another process (here: another store) cannot open the same chat.
+        with pytest.raises(SessionLocked):
+            SessionStore(tmp_path / "data").hold(info.id)
+        await manager.close_all()
+        SessionStore(tmp_path / "data").hold(info.id)
+
+    asyncio.run(go())
+
+
+def test_store_find(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    first = store.create(tmp_path)
+    assert store.find("latest").id == first.id
+    assert store.find(first.id[:18]).id == first.id
+    with pytest.raises(KeyError):
+        store.find("zzz")

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <pattern id="d1" width="8" height="8" patternUnits="userSpaceOnUse">
+      <rect width="4" height="4" fill="#fff"/><rect x="4" y="4" width="4" height="4" fill="#fff"/>
+    </pattern>
+    <pattern id="d2" width="8" height="8" patternUnits="userSpaceOnUse">
+      <rect width="4" height="4" fill="#fff"/>
+    </pattern>
+  </defs>
+  <rect width="512" height="512" fill="#0000aa"/>
+  <rect x="0" y="392" width="512" height="40" fill="url(#d1)" opacity=".9"/>
+  <rect x="0" y="432" width="512" height="40" fill="url(#d2)" opacity=".7"/>
+  <g font-family="Electrolize, 'DejaVu Sans Mono', monospace" font-weight="700" font-size="300" text-anchor="middle">
+    <text x="246" y="330" fill="#ff5555" transform="translate(-10 0)">R</text>
+    <text x="246" y="330" fill="#55ffff" transform="translate(10 0)">R</text>
+    <text x="246" y="330" fill="#ffffff">R</text>
+    <rect x="370" y="270" width="56" height="56" fill="#ffffff"/>
+  </g>
+  <rect x="96" y="180" width="320" height="14" fill="#0000aa"/>
+  <rect x="150" y="248" width="300" height="8" fill="#0000aa"/>
+</svg>

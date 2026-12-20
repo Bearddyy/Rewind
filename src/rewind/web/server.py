@@ -1,0 +1,375 @@
+"""Web server: multiple chats over REST + Server-Sent Events.
+
+Each open chat holds its engine, its log and its lock. Clients subscribe to a
+chat's event stream; on (re)connect they get a snapshot of the current view and
+then live events, so a phone that drops its connection just reconnects.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field, ValidationError
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from rewind.config import ModelProfile, Settings
+from rewind.engine import (
+    Engine,
+    EngineConfig,
+    EngineEvent,
+    ProviderFactory,
+    ToolFinished,
+    ToolStarted,
+)
+from rewind.messages import ImagePart, UserMessage, joined_text
+from rewind.plugins import load_plugins
+from rewind.provider import OpenAICompatible
+from rewind.session import CutEntry, Entry, MessageEntry, Session
+from rewind.store import SessionInfo, SessionLocked, SessionStore
+
+STATIC = Path(__file__).with_name("static")
+TITLE_CHARS = 60
+
+
+class ImageIn(BaseModel):
+    media_type: str = Field(pattern=r"^image/[a-z0-9.+-]+$")
+    data: str
+
+
+class MessageIn(BaseModel):
+    text: str = ""
+    images: list[ImageIn] = []
+
+
+class CreateIn(BaseModel):
+    cwd: str | None = None
+    title: str = ""
+
+
+class RenameIn(BaseModel):
+    title: str
+
+
+def _json(data: Any, status: int = 200) -> JSONResponse:
+    return JSONResponse(data, status_code=status)
+
+
+def _error(message: str, status: int) -> JSONResponse:
+    return _json({"error": message}, status)
+
+
+class Chat:
+    """One open chat: its log, engine, running turn and subscribers."""
+
+    def __init__(self, info: SessionInfo, session: Session, engine: Engine, lock_fd: int) -> None:
+        self.info = info
+        self.session = session
+        self.engine = engine
+        self.lock_fd = lock_fd
+        self.task: asyncio.Task[None] | None = None
+        self.error: str | None = None
+        self.queues: set[asyncio.Queue[dict[str, Any]]] = set()
+        session.subscribe(self._on_entry)
+        engine.subscribe(self._on_event)
+
+    @property
+    def running(self) -> bool:
+        return self.task is not None and not self.task.done()
+
+    def broadcast(self, event: dict[str, Any]) -> None:
+        for queue in self.queues:
+            queue.put_nowait(event)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "type": "snapshot",
+            "info": self.info.model_dump(),
+            "view": [e.model_dump(mode="json") for e in self.session.view],
+            "running": self.running,
+            "error": self.error,
+        }
+
+    def _on_entry(self, entry: Entry) -> None:
+        match entry:
+            case MessageEntry():
+                self.broadcast({"type": "entry", "entry": entry.model_dump(mode="json")})
+            case CutEntry():
+                self.broadcast({"type": "cut", "cut": entry.model_dump(mode="json")})
+
+    def _on_event(self, event: EngineEvent) -> None:
+        match event:
+            case ToolStarted(call=call):
+                self.broadcast({"type": "tool_started", "call": call.model_dump()})
+            case ToolFinished(call=call):
+                self.broadcast({"type": "tool_finished", "call_id": call.id})
+
+
+@dataclass
+class ServerConfig:
+    settings: Settings
+    default_cwd: Path
+    model: ModelProfile
+    provider_factory: ProviderFactory = OpenAICompatible.from_profile
+
+
+class ChatManager:
+    def __init__(self, config: ServerConfig) -> None:
+        self.config = config
+        self.store = SessionStore(config.settings.data_dir)
+        self.chats: dict[str, Chat] = {}
+        self._opening = asyncio.Lock()
+
+    async def open(self, session_id: str) -> Chat:
+        async with self._opening:
+            chat = self.chats.get(session_id)
+            if chat is not None:
+                return chat
+            info = self.store.get(session_id)
+            fd = self.store.hold(session_id)
+            try:
+                session = self.store.open(info)
+                engine = Engine(
+                    EngineConfig(
+                        model=self.config.model,
+                        cwd=Path(info.cwd),
+                        home=self.config.settings.data_dir,
+                        profiles=self.config.settings.profiles,
+                    ),
+                    session=session,
+                    provider_factory=self.config.provider_factory,
+                )
+            except BaseException:
+                os.close(fd)
+                raise
+            chat = Chat(info, session, engine, fd)
+            self.chats[session_id] = chat
+            return chat
+
+    async def close(self, session_id: str) -> None:
+        chat = self.chats.pop(session_id, None)
+        if chat is None:
+            return
+        if chat.task is not None and not chat.task.done():
+            chat.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await chat.task
+        await chat.engine.aclose()
+        os.close(chat.lock_fd)
+
+    async def close_all(self) -> None:
+        for session_id in list(self.chats):
+            await self.close(session_id)
+
+    def summary(self, info: SessionInfo) -> dict[str, Any]:
+        chat = self.chats.get(info.id)
+        return {**info.model_dump(), "running": bool(chat and chat.running)}
+
+    async def send(self, chat: Chat, message: UserMessage) -> None:
+        if not chat.info.title:
+            text = " ".join(joined_text(message.content).split()) or "Image"
+            chat.info = chat.info.model_copy(update={"title": text[:TITLE_CHARS]})
+        chat.info = self.store.touch(chat.info)
+        chat.error = None
+
+        async def turn() -> None:
+            try:
+                await chat.engine.run(message)
+            except asyncio.CancelledError:
+                chat.error = "interrupted"
+            except Exception as exc:
+                chat.error = f"{type(exc).__name__}: {exc}"
+            finally:
+                chat.info = self.store.touch(chat.info)
+                chat.broadcast(
+                    {
+                        "type": "turn",
+                        "running": False,
+                        "error": chat.error,
+                        "info": chat.info.model_dump(),
+                    }
+                )
+
+        chat.task = asyncio.create_task(turn())
+        chat.broadcast(
+            {"type": "turn", "running": True, "error": None, "info": chat.info.model_dump()}
+        )
+
+
+def create_app(config: ServerConfig) -> Starlette:
+    manager = ChatManager(config)
+
+    async def index(_: Request) -> Response:
+        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+
+    async def service_worker(_: Request) -> Response:
+        return FileResponse(
+            STATIC / "sw.js",
+            media_type="text/javascript",
+            headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
+        )
+
+    async def manifest(_: Request) -> Response:
+        return FileResponse(STATIC / "manifest.webmanifest", media_type="application/manifest+json")
+
+    async def list_sessions(_: Request) -> Response:
+        return _json(
+            {
+                "sessions": [manager.summary(i) for i in manager.store.list()],
+                "default_cwd": str(config.default_cwd),
+                "model": config.model.model,
+            }
+        )
+
+    async def create_session(request: Request) -> Response:
+        try:
+            body = CreateIn.model_validate(await _body(request))
+        except ValidationError as exc:
+            return _error(str(exc), 400)
+        cwd = Path(body.cwd).expanduser() if body.cwd else config.default_cwd
+        if not cwd.is_dir():
+            return _error(f"{cwd} is not a directory", 400)
+        info = manager.store.create(cwd.resolve(), title=body.title)
+        return _json(manager.summary(info), 201)
+
+    async def rename_session(request: Request) -> Response:
+        session_id = request.path_params["session_id"]
+        try:
+            body = RenameIn.model_validate(await _body(request))
+            info = manager.store.get(session_id)
+        except ValidationError as exc:
+            return _error(str(exc), 400)
+        except KeyError:
+            return _error("no such session", 404)
+        info = info.model_copy(update={"title": body.title.strip()[:200]})
+        manager.store.save(info)
+        chat = manager.chats.get(session_id)
+        if chat is not None:
+            chat.info = info
+            chat.broadcast({"type": "info", "info": info.model_dump()})
+        return _json(manager.summary(info))
+
+    async def delete_session(request: Request) -> Response:
+        session_id = request.path_params["session_id"]
+        try:
+            manager.store.get(session_id)
+        except KeyError:
+            return _error("no such session", 404)
+        await manager.close(session_id)
+        manager.store.archive(session_id)
+        return _json({"archived": session_id})
+
+    async def post_message(request: Request) -> Response:
+        chat = await _chat(request)
+        if isinstance(chat, Response):
+            return chat
+        if chat.running:
+            return _error("a turn is already running", 409)
+        try:
+            body = MessageIn.model_validate(await _body(request))
+        except ValidationError as exc:
+            return _error(str(exc), 400)
+        images = [ImagePart(media_type=i.media_type, data=i.data) for i in body.images]
+        if not body.text.strip() and not images:
+            return _error("empty message", 400)
+        await manager.send(chat, UserMessage.of(body.text, images))
+        return _json({"ok": True}, 202)
+
+    async def interrupt(request: Request) -> Response:
+        chat = await _chat(request)
+        if isinstance(chat, Response):
+            return chat
+        if chat.task is not None and not chat.task.done():
+            chat.task.cancel()
+        return _json({"ok": True})
+
+    async def events(request: Request) -> Response:
+        chat = await _chat(request)
+        if isinstance(chat, Response):
+            return chat
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        chat.queues.add(queue)
+
+        async def stream() -> AsyncIterator[str]:
+            try:
+                yield _sse(chat.snapshot())
+                while True:
+                    try:
+                        event = await asyncio.wait_for(queue.get(), 15)
+                    except TimeoutError:
+                        yield ": ping\n\n"
+                        continue
+                    yield _sse(event)
+            finally:
+                chat.queues.discard(queue)
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    async def _chat(request: Request) -> Chat | Response:
+        session_id = request.path_params["session_id"]
+        try:
+            return await manager.open(session_id)
+        except KeyError:
+            return _error("no such session", 404)
+        except SessionLocked as exc:
+            return _error(str(exc), 423)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: Starlette) -> AsyncGenerator[None]:
+        load_plugins(config.default_cwd)
+        try:
+            yield
+        finally:
+            await manager.close_all()
+
+    routes = [
+        Route("/", index),
+        Route("/sw.js", service_worker),
+        Route("/manifest.webmanifest", manifest),
+        Route("/api/sessions", list_sessions, methods=["GET"]),
+        Route("/api/sessions", create_session, methods=["POST"]),
+        Route("/api/sessions/{session_id}", rename_session, methods=["PATCH"]),
+        Route("/api/sessions/{session_id}", delete_session, methods=["DELETE"]),
+        Route("/api/sessions/{session_id}/messages", post_message, methods=["POST"]),
+        Route("/api/sessions/{session_id}/interrupt", interrupt, methods=["POST"]),
+        Route("/api/sessions/{session_id}/events", events, methods=["GET"]),
+        Mount("/static", StaticFiles(directory=STATIC), name="static"),
+    ]
+    app = Starlette(routes=routes, lifespan=lifespan)
+    app.state.manager = manager
+    return app
+
+
+async def _body(request: Request) -> Mapping[str, Any]:
+    try:
+        data = await request.json()
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}  # pyright: ignore[reportUnknownVariableType]
+
+
+def _sse(event: dict[str, Any]) -> str:
+    return f"data: {json.dumps(event, separators=(',', ':'))}\n\n"
+
+
+def serve(config: ServerConfig, host: str, port: int) -> None:
+    import uvicorn
+
+    # Event streams never end on their own; without a timeout Ctrl+C would hang.
+    uvicorn.run(
+        create_app(config), host=host, port=port, log_level="warning", timeout_graceful_shutdown=2
+    )

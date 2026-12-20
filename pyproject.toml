@@ -8,6 +8,8 @@ license = "MIT"
 dependencies = [
     "pydantic>=2.7",
     "httpx>=0.27",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
@@ -28,7 +30,7 @@ build-backend = "hatchling.build"
 packages = ["src/rewind"]
 
 [tool.pyright]
-include = ["src", "tests"]
+include = ["src", "tests", "evals"]
 exclude = ["src/rewind/tools/_kernel.py"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
@@ -48,3 +50,4 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+filterwarnings = ["ignore:Using `httpx` with `starlette.testclient`"]

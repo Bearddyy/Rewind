@@ -63,7 +63,8 @@ class Read(Tool[ReadParams]):
         return ToolResult.text(format_read(text, args.start_line, args.max_lines))
 
     def touches(self, args: ReadParams) -> FileTouch | None:
-        return FileTouch(args.path, writes=False)
+        whole = args.start_line == 1 and args.max_lines is None
+        return FileTouch(args.path, writes=False, whole=whole)
 
 
 class EditParams(ToolParams):

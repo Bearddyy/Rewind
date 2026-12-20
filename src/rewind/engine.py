@@ -83,6 +83,9 @@ class EngineConfig:
     max_depth: int = 2
     trim_hint_chars: int = 1500
     trim_hint_lines: int = 40
+    collapse_failed_calls: bool = True
+    collapse_edit_episodes: bool = True
+    trim_hints: bool = True
     params: Mapping[str, Any] = field(default_factory=dict[str, Any])
 
 
@@ -271,7 +274,8 @@ class Engine:
         message = entry.message
         assert isinstance(message, AssistantMessage)
         prepared = [self._prepare(call) for call in message.tool_calls]
-        await self._track_episode(entry, prepared)
+        if self.config.collapse_edit_episodes:
+            await self._track_episode(entry, prepared)
 
         actions: list[StepAction] = []
         logged: set[str] = set()
@@ -308,7 +312,7 @@ class Engine:
         if actions:
             if self._episode is not None and self._episode.start_id not in self.session:
                 self._episode = None
-        elif any(item.error is None for item in prepared):
+        elif self.config.collapse_failed_calls and any(item.error is None for item in prepared):
             self._drop_failed_attempts(entry)
 
     async def _execute(self, item: _Prepared, ctx: _StepContext) -> ToolResult:
@@ -322,7 +326,7 @@ class Engine:
             return ToolResult.error(f"{item.call.name} failed: {type(exc).__name__}: {exc}")
 
     def _with_hints(self, item: _Prepared, result: ToolResult) -> tuple[ContentPart, ...]:
-        if item.call.name == "rewind" or item.error is not None:
+        if not self.config.trim_hints or item.call.name == "rewind" or item.error is not None:
             return result.content
         text = joined_text(result.content)
         if (
@@ -388,7 +392,7 @@ class Engine:
             )
         for touch in touches:
             if touch is not None:
-                self._episode.record(touch.writes)
+                self._episode.record(touch.writes, touch.whole)
 
     async def _close_episode(self, tail: Sequence[MessageEntry]) -> None:
         episode, self._episode = self._episode, None

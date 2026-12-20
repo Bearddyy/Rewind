@@ -20,9 +20,23 @@ Rewind. talks to any OpenAI-compatible endpoint (llama.cpp, llama-swap, vLLM, â€
 
 ```sh
 pip install rewind-harness        # or: uv tool install rewind-harness
-rewind                            # REPL in the current directory
+rewind                            # new session in the current directory
 rewind "fix the failing test"     # one-shot
+rewind --resume                   # continue the latest session (or --resume ID)
+rewind --sessions                 # list sessions
+rewind web                        # web app on http://127.0.0.1:8765
 ```
+
+## Web app
+
+`rewind web` serves a multi-chat web app (installable as a PWA on a phone). Each
+chat has its own working folder, engine and log. Images can be attached from the
+camera, the gallery, paste or drag and drop. Chats are shared with the CLI: a
+session started in the terminal can be continued in the browser (a lock stops
+two processes driving one chat at once).
+
+There is no authentication. Bind it to a private address only, for example your
+Tailscale IP: `rewind web --host $(tailscale ip -4)`.
 
 Configuration is by environment variable:
 
@@ -108,6 +122,7 @@ uv venv && uv pip install -e '.[dev]'
 
 ## Status
 
-Early. Planned next: an eval harness for edit and tool-calling strategies, intent
-`read`/`edit` via sub-agents, deferred tools behind `find_tool`, a Textual TUI, a
-web/PWA chat UI for the phone, and computer use.
+Early. `evals/` holds an eval harness (`python -m evals.run`) comparing a plain
+harness with Rewind.'s features on real edit tasks. Planned: harder eval tasks,
+streaming replies, intent `read`/`edit` via sub-agents, deferred tools behind
+`find_tool`, a Textual TUI, and computer use.
