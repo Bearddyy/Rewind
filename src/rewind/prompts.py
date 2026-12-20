@@ -70,6 +70,11 @@ To keep it all: answer "no".
 {points}
 """
 
+REFLECT_CUTOFF = (
+    "[Thinking limit reached. Answer now: call rewind with to, keep_reply and summary, or say no.]"
+)
+"""Appended to the check's thinking when it is cut off at ``reflect_thinking_cap``."""
+
 SUB_AGENT = """\
 You are a sub-agent of Rewind., working on the user's Linux machine for another agent.
 

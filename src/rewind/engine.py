@@ -35,7 +35,7 @@ from rewind.messages import (
     joined_text,
     new_id,
 )
-from rewind.provider import CompletionRequest, Delta, OpenAICompatible, Provider
+from rewind.provider import Completion, CompletionRequest, Delta, OpenAICompatible, Provider
 from rewind.session import MessageEntry, Session, previous_step
 from rewind.shell import ShellResult, run_shell
 from rewind.tools import rewind as rewind_tool
@@ -374,15 +374,7 @@ class Engine:
         self._emit(Reflection("started"))
         outcome: Literal["applied", "declined", "capped", "cancelled"] = "declined"
         try:
-            completion = await self.provider.complete(
-                CompletionRequest(
-                    model=self.config.model.model,
-                    messages=[SystemMessage(content=self.system_prompt), *session.messages()],
-                    tools=self.tools.schemas(),  # unchanged, so the prompt cache still holds
-                    params={**self.config.model.params, **self.config.params},
-                ),
-                on_delta=_ThinkingCap(self.config.reflect_thinking_cap),
-            )
+            completion = await self._reflection_answer()
             answer = session.append(
                 completion.message, usage=completion.usage, tags=(REFLECTION_TAG,)
             )
@@ -399,6 +391,41 @@ class Engine:
             if outcome != "applied" and question.id in session:
                 session.cut(question.id, [], reason=f"reflect-{outcome}")
             self._emit(Reflection(outcome))
+
+    async def _reflection_answer(self) -> Completion:
+        """Ask the check's question; if it thinks past the cap, cut it off and make it answer.
+
+        The cut-off thinking goes back as the start of the assistant message, with
+        a line telling it to answer now, so the model closes its thinking and
+        answers from what it had. A second overrun gives up (ThinkingCapReached).
+        """
+        messages: list[Message] = [
+            SystemMessage(content=self.system_prompt),
+            *self.session.messages(),
+        ]
+
+        def request(extra: Sequence[Message] = ()) -> CompletionRequest:
+            return CompletionRequest(
+                model=self.config.model.model,
+                messages=[*messages, *extra],
+                tools=self.tools.schemas(),  # unchanged, so the prompt cache still holds
+                params={**self.config.model.params, **self.config.params},
+            )
+
+        cap = _ThinkingCap(self.config.reflect_thinking_cap)
+        try:
+            return await self.provider.complete(request(), on_delta=cap)
+        except ThinkingCapReached:
+            pass
+        thinking = f"{cap.text}\n\n{prompts.REFLECT_CUTOFF}"
+        prefill = AssistantMessage(content="", reasoning=thinking)
+        forced = await self.provider.complete(
+            request([prefill]), on_delta=_ThinkingCap(self.config.reflect_thinking_cap)
+        )
+        message = forced.message.model_copy(
+            update={"reasoning": f"{thinking}\n{forced.message.reasoning or ''}".rstrip()}
+        )
+        return replace(forced, message=message)
 
     def _reflect_size(self, message: Message) -> int:
         size = estimate_tokens(message)
@@ -685,13 +712,20 @@ class _ThinkingCap:
 
     def __init__(self, cap_tokens: int) -> None:
         self.cap_chars = cap_tokens * 4  # the same chars/4 estimate as elsewhere
+        self.parts: list[str] = []
         self.chars = 0
         self.answering = False
+
+    @property
+    def text(self) -> str:
+        """The thinking received so far."""
+        return "".join(self.parts)
 
     def __call__(self, delta: Delta) -> None:
         if delta.kind != "reasoning":
             self.answering = True
-        elif not self.answering and self.cap_chars:
+        elif not self.answering:
+            self.parts.append(delta.text)
             self.chars += len(delta.text)
-            if self.chars > self.cap_chars:
+            if self.cap_chars and self.chars > self.cap_chars:
                 raise ThinkingCapReached

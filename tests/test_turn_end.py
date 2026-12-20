@@ -328,22 +328,35 @@ def test_keep_reply_drops_only_the_thinking_of_a_tool_less_turn(tmp_path: Path) 
     assert "Summary: Drew the art above." in tool_text(messages[2])
 
 
-def test_check_that_thinks_past_the_cap_is_dropped(tmp_path: Path) -> None:
+def test_check_that_thinks_past_the_cap_is_cut_off_and_made_to_answer(tmp_path: Path) -> None:
     engine, provider = reflecting(
         tmp_path,
         [
             says(call("bash", command="true")),
             says(text="Done."),
-            AssistantMessage(
-                content="",
-                reasoning="hmm " * 400,  # ~400 tokens of thinking
-                tool_calls=(call("rewind", to="drop_work", summary="s", keep_reply=False),),
-            ),
+            AssistantMessage(content="", reasoning="hmm " * 400),  # ~400 tokens: over the cap
+            says(call("rewind", to="drop_work", summary="Did it.", keep_reply=True)),
         ],
         reflect_thinking_cap=100,
     )
+    turn_then_settle(engine)
+    forced = provider.requests[-1].messages[-1]
+    assert isinstance(forced, AssistantMessage) and forced.content == ""
+    assert forced.reasoning and forced.reasoning.startswith("hmm hmm")
+    assert forced.reasoning.endswith("or say no.]")
+    assert len(forced.reasoning) < 100 * 4 + 200  # cut near the cap, not the whole 1600 chars
+    assert shape(engine.session.messages()) == ["U", "A:rewind", "T:rewind", "A"]
+
+
+def test_check_that_overruns_twice_is_dropped(tmp_path: Path) -> None:
+    long = AssistantMessage(content="", reasoning="hmm " * 400)
+    engine, provider = reflecting(
+        tmp_path,
+        [says(call("bash", command="true")), says(text="Done."), long, long],
+        reflect_thinking_cap=100,
+    )
     before = turn_then_settle(engine)
-    assert len(provider.requests) == 3
+    assert len(provider.requests) == 4
     assert [e.id for e in engine.session.view] == before
 
 
