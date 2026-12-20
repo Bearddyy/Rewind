@@ -61,7 +61,11 @@ from rewind.tools.base import (
 )
 
 INVALID_TAG = "invalid"
-TRIM_HINT = '\n[rewind] Not needed? rewind(to="trim_last", summary="ok") with your next call.'
+TRIM_HINT = (
+    "\n[rewind] Long output. Once you have what you need from it, keep just that: "
+    'rewind(to="trim_last", summary="<what you need, e.g. 47 passed; test_parse fails: '
+    'KeyError id at parser.py:88>") with your next call.'
+)
 ERROR_HINT = "\n[rewind] If fixing this turns into a detour, call rewind() past it once it works."
 WORK_HINT = (
     "\n[rewind] ~{size} tokens of work since the user's message or your last rewind. If some "

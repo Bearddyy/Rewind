@@ -50,7 +50,8 @@ _TO = (
 _SUMMARY = (
     "Your only memory of what goes. Terse: results, facts you will need, what the user still "
     "wants. If you were asked to do or answer something, restate the answer. Your tool calls "
-    "are listed for you; their results are not. For trim_last a word will do, e.g. 'ok'."
+    "are listed for you; their results are not. For trim_last, what you need from the output, "
+    "e.g. '47 passed; test_parse fails: KeyError id at parser.py:88'."
 )
 
 
@@ -72,16 +73,20 @@ class Rewind(Tool[RewindParams]):
     companions = ("rewind_points", "rewind_turn")
 
     async def run(self, args: RewindParams, ctx: ToolContext) -> ToolResult:
-        to = args.to.strip()
+        return self.rewind(args.to, args.summary, ctx, ctx.call)
+
+    def rewind(self, to: str, summary: str, ctx: ToolContext, call: ToolCall) -> ToolResult:
+        """Do the rewind; ``call`` is how the rewinding call is kept in the context."""
+        to = to.strip()
         view = ctx.session.view
         current = ctx.session.index(ctx.step.id)
         if to in ("list", "list_all"):
             return ToolResult.text(points(view, current, None if to == "list_all" else MENU_LIMIT))
-        summary = args.summary.strip()
+        summary = summary.strip()
         if not summary:
             return ToolResult.error("summary is required (it is your memory of what is removed)")
         if to == "trim_last":
-            return self._trim(ctx, current, summary)
+            return self._trim(ctx, current, summary, call)
         if len(ctx.step_message.tool_calls) > 1:
             return ToolResult.error(
                 "rewind must be the only tool call in your response (except to='trim_last'). "
@@ -91,7 +96,6 @@ class Rewind(Tool[RewindParams]):
         if isinstance(cut, str):
             return ToolResult.error(cut)
         removed = list(view[cut:current])
-        call = ctx.call
         step = ctx.step
         stop = cut <= turn_start(view, current)
 
@@ -114,13 +118,12 @@ class Rewind(Tool[RewindParams]):
             ctx.end_turn()
         return ToolResult.text("Rewinding.")
 
-    def _trim(self, ctx: ToolContext, current: int, summary: str) -> ToolResult:
+    def _trim(self, ctx: ToolContext, current: int, summary: str, call: ToolCall) -> ToolResult:
         view = ctx.session.view
         previous = previous_step(view, current)
         if previous is None or not previous.results:
             return ToolResult.error("trim_last: there is no tool step right before this one.")
         result_ids = [e.id for e in previous.results]
-        call = ctx.call
         step = ctx.step
 
         async def apply() -> None:
@@ -215,14 +218,15 @@ class RewindTurn(Tool[RewindTurnParams]):
     listed_on_rewind = False
 
     async def run(self, args: RewindTurnParams, ctx: ToolContext) -> ToolResult:
-        return ToolResult.error(TURN_ONLY)
+        # Mid-turn it means a plain rewind (keep_reply has nothing to keep): do that, and
+        # keep it in the context as one, since the call says all a rewind needs.
+        plain = {"to": args.to, "summary": args.summary}
+        call = ToolCall(id=ctx.call.id, name="rewind", arguments=json.dumps(plain))
+        return Rewind().rewind(args.to, args.summary, ctx, call)
 
 
 TURN_HOW = "rewind_turn(to=ID, keep_reply=..., summary=...)"
 """How the end-of-turn check's points list says to use a point."""
-TURN_ONLY = (
-    "rewind_turn only answers the end-of-turn check. Mid-turn, use rewind(to=..., summary=...)."
-)
 
 
 def points(view: Sequence[MessageEntry], current: int, limit: int | None) -> str:

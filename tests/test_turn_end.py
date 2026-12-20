@@ -101,18 +101,20 @@ def test_rewind_within_the_turn_continues(tmp_path: Path) -> None:
     assert reply.content == "continued"
 
 
-def test_rewind_turn_mid_turn_is_refused(tmp_path: Path) -> None:
+def test_rewind_turn_mid_turn_is_taken_as_a_plain_rewind(tmp_path: Path) -> None:
     engine, _ = make_engine(
         tmp_path,
         [
             says(call("bash", command="true")),
-            says(call("rewind_turn", to="drop_work", keep_reply=True, summary="s")),
-            says(text="ok"),
+            says(call("rewind_turn", to="drop_work", keep_reply=True, summary="set up")),
+            says(text="continued"),
         ],
     )
-    run(engine.run("go"))
-    refused = engine.session.messages()[4]
-    assert "only answers the end-of-turn check" in tool_text(refused)
+    reply = run(engine.run("go"))
+    assert reply.content == "continued"
+    messages = engine.session.messages()
+    assert shape(messages) == ["U", "A:rewind", "T:rewind", "A"]
+    assert "Summary: set up" in tool_text(messages[2])
 
 
 # -- end-of-turn reflection ---------------------------------------------------------

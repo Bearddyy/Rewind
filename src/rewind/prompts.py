@@ -43,7 +43,9 @@ listed for you, not their results, so don't repeat them.
 - Before replying, ask: can I say what this work produced in a line or two? If so, call \
 rewind(to="drop_work", summary=...) past it, unless you need exact text from it. Same for \
 finished detours and dead ends.
-- Output you only needed to check: rewind(to="trim_last", summary="ok") with your next call.
+- Long output, once you have what you need from it: rewind(to="trim_last", summary=...) \
+with your next call, keeping the facts you need, e.g. summary="47 passed; test_parse \
+fails: KeyError id at parser.py:88". Only output you just needed to check may be "ok".
 - rewind_points() lists the points with the context each frees; use it whenever you are \
 unsure what to rewind. User asks to go back, undo or forget: rewind_points(), then \
 rewind(to=ID, summary=...). The point stays; to drop it too, pick the one above. Going \
@@ -121,9 +123,11 @@ tool calls and results. Your summary takes its place and is all you keep. rewind
 lists the points with the context each frees.
 - The summary is terse: results, facts you will need, what is left to do. Your tool calls \
 are listed for you, not their results.
-- Long output you have what you need from: rewind(to="trim_last", summary="<what you need>") \
-with your next call. Finished detours, dead ends and failed attempts: call rewind() past \
-them once you are through.
+- Long output, once you have what you need from it: rewind(to="trim_last", summary=...) \
+with your next call, keeping the facts you need, e.g. summary="47 passed; test_parse \
+fails: KeyError id at parser.py:88".
+- Finished detours, dead ends and failed attempts: call rewind() past them once you are \
+through.
 - Your task is the user's latest message: drop_work removes everything after it.
 - Files, packages and processes are untouched.
 """
