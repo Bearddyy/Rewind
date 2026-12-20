@@ -40,9 +40,7 @@ results, replies, user messages. Your summary takes its place. Nothing else surv
 facts you will need, what the user still wants. If you were asked to do or answer \
 something, restate the answer. Keep exact text only where it matters. Your tool calls are \
 listed for you, not their results, so don't repeat them.
-- Before replying, ask: can I say what this work produced in a line or two? If so, call \
-rewind(to="drop_work", summary=...) past it, unless you need exact text from it. Same for \
-finished detours and dead ends.
+- Finished detours and dead ends: call rewind() past them once you are through.
 - Long output, once you have what you need from it: rewind(to="trim_last", summary=...) \
 with your next call, keeping the facts you need, e.g. summary="47 passed; test_parse \
 fails: KeyError id at parser.py:88". Only output you just needed to check may be "ok".
