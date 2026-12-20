@@ -20,12 +20,36 @@ Rewind. talks to any OpenAI-compatible endpoint (llama.cpp, llama-swap, vLLM, �
 
 ```sh
 pip install rewind-harness        # or: uv tool install rewind-harness
-rewind                            # new session in the current directory
-rewind "fix the failing test"     # one-shot
+rewind                            # new session in the current directory (full-screen TUI)
+rewind "fix the failing test"     # one-shot, plain text (good for scripts and other agents)
+rewind --plain                    # the line-based REPL instead of the TUI
 rewind --resume                   # continue the latest session (or --resume ID)
 rewind --sessions                 # list sessions
 rewind web                        # web app on http://127.0.0.1:8765
 ```
+
+## Terminal UI
+
+In a terminal, `rewind` opens a full-screen UI in the same look as the web app:
+the chat on top and, while sub-agents run, a column for each one underneath
+(tabs when the terminal is too narrow). A pane glitches out once its result is
+handed to the agent that started it.
+
+- Enter sends; Ctrl+J or Alt+Enter starts a new line; ↑/↓ recall earlier messages.
+- `@image.png`, or dropping an image file on the terminal, attaches it. The chat
+  shows a dithered ASCII preview; the model gets the real image.
+- Click a pane's **■ stop**, or Tab (or Ctrl+N) to the pane and press `s`. The
+  parent is told you stopped it and asks before starting it again.
+- Click `⟲ Rewound.`, a tool call or `░ thinking` to open it; Ctrl+O opens the
+  last rewind.
+- Esc or Ctrl+C interrupts a turn; Ctrl+Q quits.
+- The status bar's model, thinking, check, memory and skills settings are
+  clickable. It also shows context size, tokens per second, prompt speed and the
+  cache hit rate.
+- `/help` lists the commands: `/model`, `/think`, `/check`, `/memory`, `/skills`,
+  `/agents`, `/stop <id>`, `/rewound`, `/exit`.
+
+Piped input or output always gets the plain line-based REPL.
 
 ## Web app
 
@@ -49,7 +73,7 @@ Configuration is by environment variable:
 | `REWIND_PYTHON` | a venv in the data directory, used by the `python` tool |
 | `REWIND_DATA_DIR` | `$XDG_DATA_HOME/rewind` |
 
-In the REPL, `@image.png` attaches an image and Ctrl+C interrupts a turn.
+In the plain REPL, `@image.png` attaches an image and Ctrl+C interrupts a turn.
 
 ## How the context stays clean
 
@@ -147,4 +171,4 @@ uv venv && uv pip install -e '.[dev]'
 Early. `evals/` holds an eval harness (`python -m evals.run`) comparing a plain
 harness with Rewind.'s features on real edit tasks. Planned: harder eval tasks,
 streaming replies, intent `read`/`edit` via sub-agents, deferred tools behind
-`find_tool`, a Textual TUI, and computer use.
+`find_tool`, and computer use.

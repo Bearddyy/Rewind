@@ -7,6 +7,7 @@ import random
 import sys
 
 BG = "#0000aa"
+BG_DEEP = "#000088"
 FG = "#ffffff"
 ACCENT = "#ff5555"
 ACCENT_INK = "#ff3333"

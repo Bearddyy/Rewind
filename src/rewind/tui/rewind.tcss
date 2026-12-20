@@ -1,0 +1,105 @@
+/* Rewind. TUI: DOS blue, white ink, cyan and red accents, dashed dither edges. */
+$blue: #0000aa;
+$deep: #000088;
+$ink: #ffffff;
+$muted: #aaaaaa;
+$cyan: #55ffff;
+$red: #ff5555;
+
+Screen {
+    background: $blue;
+    color: $ink;
+}
+
+/* top bar */
+#top { height: 1; padding: 0 1; background: $blue; }
+#top .brand { width: auto; margin-right: 2; }
+#top .title { width: 1fr; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+#top .saved { width: auto; padding: 0 1; background: $deep; }
+#top .saved.rewinding { background: $red; }
+#bar { height: 1; padding: 0 1; }
+
+/* transcripts */
+.transcript {
+    height: 1fr;
+    padding: 0 2 1 2;
+    scrollbar-size-vertical: 1;
+    scrollbar-color: $ink 60%;
+    scrollbar-color-hover: $ink;
+    scrollbar-color-active: $cyan;
+    scrollbar-background: $blue;
+    scrollbar-background-hover: $blue;
+    scrollbar-background-active: $blue;
+}
+#main { height: 1fr; }
+.splash { height: auto; margin-top: 2; align-horizontal: center; }
+.splash .logo { width: auto; }
+.splash .hint { width: auto; margin-top: 1; text-align: center; }
+
+.user { height: auto; border-left: thick $cyan; padding: 0 1; margin-top: 1; }
+.assistant { height: auto; margin-top: 1; }
+.assistant.summary { border-left: thick $cyan; padding-left: 1; }
+.assistant .who { height: 1; }
+.engine { height: auto; margin-top: 1; }
+.note { height: auto; margin-top: 1; }
+.toggle { height: auto; }
+.toggle:hover { background: $deep; }
+.tool { height: auto; }
+.thinking { height: auto; }
+
+Markdown { background: transparent; margin: 0; padding: 0; height: auto; }
+MarkdownFence { background: $deep; margin: 1 0; }
+MarkdownBlockQuote { border-left: outer $cyan; background: $deep; }
+MarkdownTable { background: $deep; }
+
+.fold { height: auto; margin-top: 1; }
+.fold-head { height: auto; }
+.fold-head:hover { background: $deep; }
+.fold-body { height: auto; border-left: dashed $muted; padding-left: 1; text-opacity: 75%; }
+
+/* sub-agents: a column each, under the main agent */
+#agents { height: 45%; min-height: 10; border-top: heavy $ink; }
+#agents .tabs { height: 1; background: $deep; }
+#agents .tab { width: auto; color: $muted; }
+#agents .tab:hover { color: $ink; }
+#agents .tab.selected { color: $blue; background: $cyan; }
+#agents .row { height: 1fr; }
+.pane { width: 1fr; height: 1fr; background: $deep; border-left: solid $ink; }
+.pane:first-child { border-left: none; }
+.pane:focus { background: #00007a; }
+.pane:focus .pane-head { background: $cyan 25%; }
+.pane-head { height: 2; border-bottom: dashed $muted; padding: 0 1; }
+.pane-head .id { width: auto; margin-right: 1; }
+.pane-head .task { width: 1fr; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+.pane-head .state { width: auto; margin: 0 1; }
+.pane-head .stop { width: auto; color: $red; padding: 0 1; }
+.pane-head .stop:hover { background: $red; color: $blue; }
+.pane-body { padding: 0 1 1 1; background: $deep; scrollbar-background: $deep; }
+.pane.glitch-a { tint: $red 45%; }
+.pane.glitch-b { tint: $cyan 45%; }
+
+/* composer */
+#attachments { height: auto; padding: 0 2; }
+#attachments .chip { width: auto; margin-right: 2; }
+#attachments .chip:hover { background: $deep; }
+#composer-row { height: auto; max-height: 10; border-top: solid $ink; padding: 0 1; }
+#composer-row .caret { width: 2; color: $cyan; }
+#input { height: auto; max-height: 8; background: $blue; border: none; padding: 0; }
+#input:focus { border: none; }
+#input .text-area--cursor-line { background: transparent; }
+#input .text-area--placeholder { color: $muted; }
+
+/* status bar */
+#status { height: 1; background: $deep; padding: 0 1; }
+#status .setting { width: auto; margin-right: 2; }
+#status .setting:hover { background: $cyan; color: $blue; }
+#status .activity { width: 1fr; text-wrap: nowrap; text-overflow: ellipsis; }
+#status .stats { width: auto; }
+
+/* model picker */
+ModelPicker { align: center middle; background: $blue 60%; }
+#models { width: 80%; height: 70%; border: heavy $cyan; background: $blue; }
+#models > .option-list--option-highlighted { background: $cyan; color: $blue; }
+
+Toast { background: $deep; border-left: thick $cyan; }
+Tooltip { background: $deep; color: $ink; border: solid $cyan; }

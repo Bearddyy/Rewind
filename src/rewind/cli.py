@@ -1,11 +1,10 @@
-"""``rewind`` command: a plain line-based REPL (the Textual TUI comes later)."""
+"""``rewind`` command: the full-screen TUI, or a plain line-based REPL / one-shot run."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import contextlib
-import json
 import os
 import signal
 import sys
@@ -16,7 +15,9 @@ from pathlib import Path
 
 from rewind import copilot, theme
 from rewind.agents import ENDED, AgentEngineEvent, AgentStarted, AgentStatus, PoolEvent
-from rewind.config import THINKING_LEVELS, ModelProfile, Settings, Thinking
+from rewind.commands import HELP, Commands, parse_user_input
+from rewind.config import THINKING_LEVELS, ModelProfile, Settings
+from rewind.display import fold_why, short_args
 from rewind.engine import (
     REFLECTION_TAG,
     Engine,
@@ -30,14 +31,11 @@ from rewind.engine import (
     ToolStarted,
 )
 from rewind.history import Fold, Timeline
-from rewind.learning import MODES, Mode
+from rewind.learning import MODES
 from rewind.messages import (
     AssistantMessage,
-    ImagePart,
-    ToolCall,
     ToolMessage,
     UserMessage,
-    image_media_type,
     joined_text,
 )
 from rewind.plugins import load_plugins
@@ -54,27 +52,11 @@ def out(text: str = "") -> None:
     sys.stdout.flush()
 
 
-def short_args(call: ToolCall, limit: int = 100) -> str:
-    try:
-        args = json.loads(call.arguments or "{}")
-    except json.JSONDecodeError:
-        return call.arguments[:limit]
-    text = " ".join(f"{k}={v}" for k, v in args.items()) if isinstance(args, dict) else str(args)  # pyright: ignore[reportUnknownVariableType]
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-REASONS = {
-    "rewind:reflect": "end-of-turn rewind",
-    "failed-call": "failed call retried",
-    "edit-episode": "edits collapsed",
-    "trim": "output trimmed",
-}
 EXPAND_KEY = "Ctrl+O"
 
 
 def fold_line(fold: Fold, *, hint: bool = True) -> str:
-    why = REASONS.get(fold.reason) or fold.reason.replace("rewind:", "rewind ")
+    why = fold_why(fold)
     sign = "-" if fold.saved >= 0 else "+"
     meta = f"  {fold.messages} msg · {sign}{abs(fold.saved)} tok · {why}"
     if hint:
@@ -255,20 +237,6 @@ class Printer:
                     out(theme.paint("    " + line[:160], colour))
 
 
-def parse_thinking(text: str) -> Thinking | None:
-    for level in THINKING_LEVELS:
-        if text == level:
-            return level
-    return None
-
-
-def parse_mode(text: str) -> Mode | None:
-    for mode in MODES:
-        if text == mode:
-            return mode
-    return None
-
-
 async def finish_review(engine: Engine) -> None:
     """Let a running memory/skills review finish before exiting (up to two minutes)."""
     if engine.reviewing:
@@ -293,7 +261,7 @@ def agent_printer(prompt: Prompt) -> Callable[[PoolEvent], None]:
             case AgentStatus() if agent.status in ENDED:
                 later = (
                     " (its result goes to the agent with your next message)"
-                    if agent.parent is None and agent.background
+                    if agent.parent is None and agent.background and prompt.active
                     else ""
                 )
                 prompt.above(tag + theme.paint(f"{agent.status}{later}", theme.MUTED))
@@ -312,26 +280,28 @@ def bind_keys() -> None:
     readline.parse_and_bind(r'"\C-o": "\C-a\C-k/rewound\n"')
 
 
-def parse_user_input(text: str, cwd: Path) -> UserMessage:
-    """``@path`` words naming image files are attached as images."""
-    words: list[str] = []
-    images: list[ImagePart] = []
-    for word in text.split(" "):
-        if word.startswith("@") and len(word) > 1:
-            path = (cwd / Path(word[1:]).expanduser()).resolve()
-            if path.is_file() and image_media_type(path):
-                images.append(ImagePart.from_path(path))
-                continue
-        words.append(word)
-    return UserMessage.of(" ".join(words).strip(), images)
+DESCRIPTION = """\
+Rewind. agent harness.
+
+How it runs:
+  rewind                 in a terminal: the full-screen TUI
+  rewind "a prompt"      run one prompt, print plain text, exit (good for scripts and agents)
+  rewind --plain         the line-based REPL, no full-screen UI
+  ... | rewind           piped input or output: the line-based REPL, plain text
+
+Other commands: `rewind web --help` (the web app), `rewind login copilot`."""
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rewind",
-        description="Rewind. agent harness. `rewind web --help` for the web app.",
+        description=DESCRIPTION,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("prompt", nargs="*", help="run this prompt and exit")
+    parser.add_argument("prompt", nargs="*", help="run this prompt, print the reply and exit")
+    parser.add_argument(
+        "--plain", action="store_true", help="the line-based REPL instead of the full-screen TUI"
+    )
     parser.add_argument("--model", help="model id (default $REWIND_MODEL)")
     parser.add_argument("--base-url", help="OpenAI-compatible base URL (default $REWIND_BASE_URL)")
     parser.add_argument("--cwd", type=Path, help="working directory (default: current)")
@@ -356,6 +326,11 @@ def build_parser() -> argparse.ArgumentParser:
             "(default: learn, or the resumed session's setting)",
         )
     return parser
+
+
+def use_tui(args: argparse.Namespace) -> bool:
+    """The TUI only for an interactive session in a real terminal."""
+    return not args.prompt and not args.plain and sys.stdin.isatty() and sys.stdout.isatty()
 
 
 def build_web_parser() -> argparse.ArgumentParser:
@@ -439,15 +414,6 @@ async def _session_main(
 ) -> int:
     load_plugins(cwd)
     session = store.open(info)
-
-    def titled(message: UserMessage) -> UserMessage:
-        nonlocal info
-        if not info.title:
-            text = " ".join(joined_text(message.content).split()) or "Image"
-            info = info.model_copy(update={"title": text[:60]})
-        info = store.touch(info)
-        return message
-
     engine = Engine(
         EngineConfig(
             model=main,
@@ -461,153 +427,93 @@ async def _session_main(
         ),
         session=session,
     )
+    commands = Commands(store, info, engine, default, settings)
+    try:
+        if use_tui(args):
+            from rewind.tui.app import RewindApp
+
+            await RewindApp(commands).run_async()
+            return 0
+        return await _plain(args, commands)
+    finally:
+        await engine.aclose()
+        sys.stdout.write(theme.reset())
+
+
+async def _plain(args: argparse.Namespace, commands: Commands) -> int:
+    """The line-based REPL, or one prompt and out."""
+    engine, cwd = commands.engine, commands.engine.config.cwd
+    session = engine.session
     prompt = Prompt()
     printer = Printer(session, prompt)
     session.subscribe(printer.on_entry)
     engine.subscribe(printer.on_event)
     engine.agents.subscribe(agent_printer(prompt))
-    try:
-        if args.prompt:
-            await engine.run(titled(parse_user_input(" ".join(args.prompt), cwd)))
+    if args.prompt:
+        await engine.run(commands.titled(parse_user_input(" ".join(args.prompt), cwd)))
+        await finish_review(engine)
+        return 0
+    info, main = commands.info, engine.config.model
+    out(theme.banner())
+    out(
+        theme.paint(f"model {main.model} @ {main.base_url}   thinking {info.thinking}", theme.MUTED)
+    )
+    out(theme.paint(f"cwd {cwd}   session {info.id}", theme.MUTED))
+    out(theme.paint(f"memory {info.memory}   skills {info.skills}", theme.MUTED))
+    if session.view:
+        out(theme.paint(f"resumed: {len(session.view)} messages in context", theme.CYAN))
+    out(
+        theme.paint(
+            f"@file.png attaches an image · Ctrl+O shows what a rewind removed · {HELP}"
+            " · Ctrl+D quits · Ctrl+C interrupts a turn",
+            theme.MUTED,
+        )
+    )
+    current: list[asyncio.Task[AssistantMessage]] = []
+
+    def interrupt() -> None:
+        if current and not current[0].done():
+            current[0].cancel()
+        else:
+            out(theme.paint("(Ctrl+D or /exit to quit)", theme.MUTED))
+
+    asyncio.get_running_loop().add_signal_handler(signal.SIGINT, interrupt)
+    bind_keys()
+    while True:
+        prompt.active = True
+        try:
+            line = await asyncio.to_thread(input, prompt.text())
+        except EOFError:
             await finish_review(engine)
             return 0
-        out(theme.banner())
-        out(
-            theme.paint(
-                f"model {main.model} @ {main.base_url}   thinking {info.thinking}", theme.MUTED
-            )
-        )
-        out(theme.paint(f"cwd {cwd}   session {info.id}", theme.MUTED))
-        out(theme.paint(f"memory {info.memory}   skills {info.skills}", theme.MUTED))
-        if session.view:
-            out(theme.paint(f"resumed: {len(session.view)} messages in context", theme.CYAN))
-        out(
-            theme.paint(
-                "@file.png attaches an image · /rewound [n] or Ctrl+O shows what a rewind removed"
-                " · /model [id], /think [level], /check [on|off], /memory, /skills [learn|use|off]"
-                " · /agents, /stop <id>"
-                " · /exit or Ctrl+D quits"
-                " · Ctrl+C interrupts a turn",
-                theme.MUTED,
-            )
-        )
-        current: list[asyncio.Task[AssistantMessage]] = []
-
-        def interrupt() -> None:
-            if current and not current[0].done():
-                current[0].cancel()
-            else:
-                out(theme.paint("(Ctrl+D or /exit to quit)", theme.MUTED))
-
-        asyncio.get_running_loop().add_signal_handler(signal.SIGINT, interrupt)
-        bind_keys()
-        while True:
-            prompt.active = True
-            try:
-                line = await asyncio.to_thread(input, prompt.text())
-            except EOFError:
-                await finish_review(engine)
-                return 0
-            finally:
-                prompt.active = False
-            if not line.strip():
-                continue
-            if line.strip() in ("/exit", "/quit"):
-                await finish_review(engine)
-                return 0
-            command, _, rest = line.strip().partition(" ")
-            if command == "/rewound":
-                printer.expand(int(rest) if rest.strip().isdigit() else 1)
-                continue
-            if command == "/model":
-                wanted = rest.strip()
-                models, errors = await copilot.available_models(default, settings.data_dir)
-                for error in errors:
-                    out(theme.paint(f"[error] listing models: {error}", theme.ACCENT_INK))
-                if wanted:
-                    matches = [m for m in models if m.id == wanted] or [
-                        m for m in models if wanted in m.id
-                    ]
-                    if len(matches) == 1 or not models:
-                        chosen = matches[0].id if matches else wanted
-                        try:
-                            profile = copilot.resolve(default, settings.data_dir, chosen)
-                        except copilot.CopilotError as exc:
-                            out(theme.paint(f"[error] {exc}", theme.ACCENT_INK))
-                            continue
-                        info = info.model_copy(update={"model": chosen})
-                        store.save(info)
-                        engine.set_model(profile=profile)
-                        out(theme.paint(f"model {chosen}", theme.CYAN))
-                        continue
-                    out(theme.paint(f"{wanted!r} matches {len(matches)} models", theme.ACCENT))
-                chosen_id = info.model or default.model
-                for m in models:
-                    mark = "▓" if m.id == chosen_id else " "
-                    loaded = theme.paint(" ● loaded", theme.CYAN) if m.loaded else ""
-                    out(f"{mark} {m.id}{loaded}")
-                    if m.name:
-                        out(theme.paint(f"    {m.name}", theme.MUTED))
-                continue
-            if command == "/think":
-                level = parse_thinking(rest.strip())
-                if level is not None:
-                    info = info.model_copy(update={"thinking": level})
-                    store.save(info)
-                    engine.set_model(thinking=level)
-                levels = ", ".join(THINKING_LEVELS)
-                out(theme.paint(f"thinking {info.thinking} ({levels})", theme.MUTED))
-                continue
-            if command == "/agents":
-                agents = list(engine.agents.agents.values())
-                for a in agents:
-                    handed = " · result handed over" if a.ingested else ""
-                    out(f"{a.id} [{a.status}{handed}] {' '.join(a.task.split())[:90]}")
-                if not agents:
-                    out(theme.paint("no sub-agents yet", theme.MUTED))
-                continue
-            if command == "/stop":
-                agent = engine.agents.agents.get(rest.strip())
-                if agent is None:
-                    out(theme.paint("usage: /stop <sub-agent id> (see /agents)", theme.MUTED))
-                else:
-                    await engine.agents.stop(agent, by="user")
-                continue
-            if command == "/check":
-                if rest.strip() in ("on", "off"):
-                    info = info.model_copy(update={"check": rest.strip() == "on"})
-                    store.save(info)
-                    engine.config = replace(engine.config, reflect=info.check)
-                state = "on" if info.check else "off"
-                out(theme.paint(f"end-of-turn rewind check {state} (on or off)", theme.MUTED))
-                continue
-            if command in ("/memory", "/skills"):
-                key, wanted = command[1:], rest.strip()
-                mode = parse_mode(wanted)
-                if mode is not None:
-                    info = info.model_copy(update={key: mode})
-                    store.save(info)
-                    if key == "memory":
-                        engine.set_modes(memory=mode)
-                    else:
-                        engine.set_modes(skills=mode)
-                out(theme.paint(f"{key} {getattr(info, key)} (learn, use or off)", theme.MUTED))
-                continue
-            task = asyncio.create_task(engine.run(titled(parse_user_input(line, cwd))))
-            current[:] = [task]
-            try:
-                await task
-            except asyncio.CancelledError:
-                if not task.cancelled():
-                    raise
-                out(theme.paint("[turn interrupted]", theme.ACCENT))
-            except Exception as exc:
-                out(theme.paint(f"[error] {type(exc).__name__}: {exc}", theme.ACCENT_INK))
-            finally:
-                current.clear()
-    finally:
-        await engine.aclose()
-        sys.stdout.write(theme.reset())
+        finally:
+            prompt.active = False
+        if not line.strip():
+            continue
+        if line.strip() in ("/exit", "/quit"):
+            await finish_review(engine)
+            return 0
+        command, _, rest = line.strip().partition(" ")
+        if command == "/rewound":
+            printer.expand(int(rest) if rest.strip().isdigit() else 1)
+            continue
+        notes = await commands.run(line)
+        if notes is not None:
+            for note in notes:
+                out(note.painted())
+            continue
+        task = asyncio.create_task(engine.run(commands.titled(parse_user_input(line, cwd))))
+        current[:] = [task]
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not task.cancelled():
+                raise
+            out(theme.paint("[turn interrupted]", theme.ACCENT))
+        except Exception as exc:
+            out(theme.paint(f"[error] {type(exc).__name__}: {exc}", theme.ACCENT_INK))
+        finally:
+            current.clear()
 
 
 def login_main(argv: list[str]) -> int:

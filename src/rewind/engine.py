@@ -1030,6 +1030,10 @@ class Engine:
                 break
         return sum(estimate_tokens(e.message) for e in view[start:end])
 
+    def context_tokens(self) -> int:
+        """Roughly how big the context is now (for a status bar)."""
+        return self._context_size()
+
     def _context_size(self) -> int:
         """Prompt tokens of the last request, plus an estimate of what came after it."""
         view = self.session.view
