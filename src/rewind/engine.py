@@ -272,6 +272,7 @@ class Engine:
         self.tools = tools
         self._provider_factory = provider_factory
         self.provider = provider_factory(config.model)
+        self._retired: list[Provider] = []
         self._listeners: list[EventListener] = []
         self._episode: episodes.Episode | None = None
         self._children: list[Engine] = []
@@ -319,9 +320,15 @@ class Engine:
         )
         self.learned = self._read_learned()
 
-    def set_model(self, *, model: str | None = None, thinking: Thinking | None = None) -> None:
-        """Switch model (on the same endpoint) and thinking level from the next request on."""
-        profile = replace(self.config.model, model=model) if model else self.config.model
+    def set_model(
+        self, *, profile: ModelProfile | None = None, thinking: Thinking | None = None
+    ) -> None:
+        """Switch model (and endpoint, if it differs) and thinking from the next request on."""
+        profile = profile or self.config.model
+        if not profile.same_endpoint(self.config.model):
+            # requests already under way (the check, a review) keep the old one
+            self._retired.append(self.provider)
+            self.provider = self._provider_factory(profile)
         self.config = replace(self.config, model=profile, thinking=thinking or self.config.thinking)
 
     def _read_learned(self) -> str:
@@ -360,12 +367,16 @@ class Engine:
         self.end_turn_requested = False
         self._error_hinted = False
         self._turns_unreviewed += 1
-        for _ in range(self.config.max_steps):
+        # Only the first request answers the user; tool follow-ups, sub-agents and
+        # reviews are the agent's (Copilot counts only the user's as premium requests).
+        users = self.config.depth == 0 and self.config.allowed_tools is None
+        for step in range(self.config.max_steps):
             completion = await self._complete(
                 [SystemMessage(content=self.system_prompt), *self.session.messages()],
                 cap=self.config.step_thinking_cap,
                 cutoff=prompts.STEP_CUTOFF,
                 on_delta=self._emit_delta if self.config.stream and self._listeners else None,
+                initiator="user" if users and step == 0 else "agent",
             )
             entry = self.session.append(completion.message, usage=completion.usage)
             if not completion.message.tool_calls:
@@ -615,6 +626,7 @@ class Engine:
         cap: int,
         cutoff: str,
         on_delta: DeltaListener | None = None,
+        initiator: Literal["user", "agent"] = "agent",
     ) -> Completion:
         """One model request; if it thinks past ``cap``, cut it off and make it answer.
 
@@ -633,6 +645,7 @@ class Engine:
                 messages=[*messages, *extra],
                 tools=self.schemas(),
                 params=params,
+                initiator=initiator,
             )
 
         if not cap:
@@ -734,6 +747,8 @@ class Engine:
                 await review
         await self.tools.aclose()
         await self.provider.aclose()
+        for provider in self._retired:
+            await provider.aclose()
 
     # -- steps ---------------------------------------------------------------
 

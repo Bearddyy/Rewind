@@ -2,6 +2,7 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -239,7 +240,7 @@ def test_thinking_level_is_sent_as_reasoning_effort(tmp_path: Path) -> None:
     engine, provider = make_engine(tmp_path, [says(text="a"), says(text="b")])
     asyncio.run(engine.run("hi"))
     assert "reasoning_effort" not in provider.requests[-1].params
-    engine.set_model(model="other-model", thinking="high")
+    engine.set_model(profile=replace(engine.config.model, model="other-model"), thinking="high")
     asyncio.run(engine.run("again"))
     assert provider.requests[-1].params["reasoning_effort"] == "high"
     assert provider.requests[-1].model == "other-model"

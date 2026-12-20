@@ -41,6 +41,8 @@ class CompletionRequest:
     messages: Sequence[Message]
     tools: Sequence[ToolSchema] = ()
     params: Mapping[str, Any] = field(default_factory=dict[str, Any])
+    initiator: Literal["user", "agent"] = "user"
+    """user: answering the user's message; agent: tool follow-ups and background work."""
 
 
 @dataclass(frozen=True)
@@ -135,7 +137,13 @@ class OpenAICompatible:
 
     @classmethod
     def from_profile(cls, profile: ModelProfile) -> OpenAICompatible:
+        if profile.kind == "copilot":
+            return CopilotProvider(profile.api_key or "", send_reasoning=profile.send_reasoning)
         return cls(profile.base_url, api_key=profile.api_key, send_reasoning=profile.send_reasoning)
+
+    def request_headers(self, request: CompletionRequest) -> dict[str, str]:
+        """Per-request headers (none here; Copilot adds some)."""
+        return {}
 
     async def complete(
         self, request: CompletionRequest, on_delta: DeltaListener | None = None
@@ -157,22 +165,27 @@ class OpenAICompatible:
                 }
                 for t in request.tools
             ]
+        extra = self.request_headers(request)
         if on_delta is None:
-            response = await self._client.post("/chat/completions", json=body)
+            response = await self._client.post("/chat/completions", json=body, headers=extra)
             if response.status_code >= 400:
                 raise ProviderError(f"HTTP {response.status_code}: {response.text[:2000]}")
             return parse_completion(response.json())
         body["stream"] = True
         body["stream_options"] = {"include_usage": True}
         try:
-            return await self._stream(body, on_delta)
+            return await self._stream(body, on_delta, extra)
         except _StreamOptionsRejected:
             del body["stream_options"]  # some servers only know plain streaming
-            return await self._stream(body, on_delta)
+            return await self._stream(body, on_delta, extra)
 
-    async def _stream(self, body: JsonObject, on_delta: DeltaListener) -> Completion:
+    async def _stream(
+        self, body: JsonObject, on_delta: DeltaListener, extra: Mapping[str, str]
+    ) -> Completion:
         state = StreamState()
-        async with self._client.stream("POST", "/chat/completions", json=body) as response:
+        async with self._client.stream(
+            "POST", "/chat/completions", json=body, headers=extra
+        ) as response:
             if response.status_code >= 400:
                 text = (await response.aread()).decode(errors="replace")
                 if "stream_options" in body and "stream_options" in text:
@@ -194,6 +207,30 @@ class OpenAICompatible:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+
+class CopilotProvider(OpenAICompatible):
+    """GitHub Copilot's Chat Completions: its headers, and who started each request.
+
+    ``x-initiator`` tells Copilot whether the user or the agent made a request;
+    only the user's count as premium requests.
+    """
+
+    def __init__(self, token: str, *, send_reasoning: bool = True) -> None:
+        from rewind import copilot
+
+        super().__init__(copilot.API_URL, send_reasoning=send_reasoning)
+        self._client.headers.update(copilot.headers(token))
+
+    def request_headers(self, request: CompletionRequest) -> dict[str, str]:
+        extra = {"x-initiator": request.initiator}
+        if any(
+            isinstance(m, UserMessage | ToolMessage)
+            and any(isinstance(p, ImagePart) for p in m.content)
+            for m in request.messages
+        ):
+            extra["Copilot-Vision-Request"] = "true"
+        return extra
 
 
 class _StreamOptionsRejected(Exception):

@@ -23,6 +23,7 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from rewind import copilot
 from rewind.config import ModelProfile, Settings, Thinking
 from rewind.engine import (
     Engine,
@@ -40,7 +41,7 @@ from rewind.history import Timeline
 from rewind.learning import Mode
 from rewind.messages import ImagePart, UserMessage, joined_text
 from rewind.plugins import load_plugins
-from rewind.provider import OpenAICompatible, list_models
+from rewind.provider import OpenAICompatible
 from rewind.session import CutEntry, Entry, MessageEntry, Session
 from rewind.store import SessionInfo, SessionLocked, SessionStore
 
@@ -65,6 +66,7 @@ class CreateIn(BaseModel):
     skills: Mode = "learn"
     model: str | None = None
     thinking: Thinking = "auto"
+    check: bool = True
 
 
 class PatchIn(BaseModel):
@@ -74,6 +76,7 @@ class PatchIn(BaseModel):
     model: str | None = None
     """A model id; "" goes back to the default."""
     thinking: Thinking | None = None
+    check: bool | None = None
 
 
 def _json(data: Any, status: int = 200) -> JSONResponse:
@@ -176,12 +179,16 @@ class ChatManager:
             fd = self.store.hold(session_id)
             try:
                 session = self.store.open(info)
+                warning = None
+                try:
+                    profile = self.profile(info.model)
+                except copilot.CopilotError as exc:
+                    profile, warning = self.config.model, f"{exc}; using {self.config.model.model}"
                 engine = Engine(
                     EngineConfig(
-                        model=replace(
-                            self.config.model, model=info.model or self.config.model.model
-                        ),
+                        model=profile,
                         thinking=info.thinking,
+                        reflect=info.check,
                         cwd=Path(info.cwd),
                         home=self.config.settings.data_dir,
                         profiles=self.config.settings.profiles,
@@ -195,8 +202,13 @@ class ChatManager:
                 os.close(fd)
                 raise
             chat = Chat(info, session, engine, fd)
+            chat.error = warning
             self.chats[session_id] = chat
             return chat
+
+    def profile(self, model: str | None) -> ModelProfile:
+        """The profile for a chat's model id (raises CopilotError if not logged in)."""
+        return copilot.resolve(self.config.model, self.config.settings.data_dir, model)
 
     async def close(self, session_id: str) -> None:
         chat = self.chats.pop(session_id, None)
@@ -274,11 +286,15 @@ def create_app(config: ServerConfig) -> Starlette:
         )
 
     async def get_models(_: Request) -> Response:
-        try:
-            models = await list_models(config.model.base_url, config.model.api_key)
-        except Exception as exc:
-            return _json({"models": [], "error": f"{type(exc).__name__}: {exc}"})
-        return _json({"models": [asdict(m) for m in models], "default": config.model.model})
+        """The main endpoint's models, then Copilot's (as copilot/<id>) if logged in."""
+        models, errors = await copilot.available_models(config.model, config.settings.data_dir)
+        return _json(
+            {
+                "models": [asdict(m) for m in models],
+                "default": config.model.model,
+                **({"error": "; ".join(errors)} if errors else {}),
+            }
+        )
 
     async def create_session(request: Request) -> Response:
         try:
@@ -295,6 +311,7 @@ def create_app(config: ServerConfig) -> Starlette:
             skills=body.skills,
             model=body.model or None,
             thinking=body.thinking,
+            check=body.check,
         )
         return _json(manager.summary(info), 201)
 
@@ -322,17 +339,24 @@ def create_app(config: ServerConfig) -> Starlette:
             update["model"] = body.model or None
         if body.thinking is not None:
             update["thinking"] = body.thinking
+        if body.check is not None:
+            update["check"] = body.check
+        profile = None
+        if body.model is not None:
+            try:
+                profile = manager.profile(body.model or None)
+            except copilot.CopilotError as exc:
+                return _error(str(exc), 400)
         info = info.model_copy(update=update)
         manager.store.save(info)
         if chat is not None:
             chat.info = info
             if body.memory is not None or body.skills is not None:
                 chat.engine.set_modes(memory=body.memory, skills=body.skills)
-            if body.model is not None or body.thinking is not None:
-                chat.engine.set_model(
-                    model=(body.model or config.model.model) if body.model is not None else None,
-                    thinking=body.thinking,
-                )
+            if profile is not None or body.thinking is not None:
+                chat.engine.set_model(profile=profile, thinking=body.thinking)
+            if body.check is not None:
+                chat.engine.config = replace(chat.engine.config, reflect=body.check)
             chat.broadcast({"type": "info", "info": info.model_dump()})
         return _json(manager.summary(info))
 

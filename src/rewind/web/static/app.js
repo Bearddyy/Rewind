@@ -232,19 +232,29 @@ function prefs() {
     skills: localStorage.getItem("rewind.skills") || "learn",
     model: localStorage.getItem("rewind.model") || null,
     thinking: localStorage.getItem("rewind.thinking") || "auto",
+    check: localStorage.getItem("rewind.check") !== "false",
   };
 }
 
 function settings() {
   const info = state.current ? state.info : null;
-  const base = info ? { memory: info.memory, skills: info.skills, model: info.model, thinking: info.thinking } : prefs();
+  const base = info
+    ? { memory: info.memory, skills: info.skills, model: info.model, thinking: info.thinking, check: info.check }
+    : prefs();
   return {
     memory: base.memory || "learn",
     skills: base.skills || "learn",
     model: base.model || state.defaultModel,
     thinking: base.thinking || "auto",
+    check: base.check !== false,
   };
 }
+
+// The end-of-turn check: one background request after each turn.
+const CHECK = [
+  [true, "on", "after each turn, ask whether to rewind it (one background request)"],
+  [false, "off", "no end-of-turn check"],
+];
 
 function renderSettings() {
   const now = settings();
@@ -255,6 +265,7 @@ function renderSettings() {
     el("span", { class: "bars", text: MODE_BARS[now.memory] }),
     " · skl ",
     el("span", { class: "bars", text: MODE_BARS[now.skills] }),
+    now.check ? "" : " · check off",
     " ▾",
   );
   if ($("#settings").hidden) return;
@@ -282,6 +293,20 @@ function renderSettings() {
   thinking.value = now.thinking;
   for (const seg of document.querySelectorAll("#settings .seg")) {
     const key = seg.dataset.key;
+    if (key === "check") {
+      seg.replaceChildren(
+        ...CHECK.map(([value, label, help]) =>
+          el("button", {
+            type: "button",
+            class: value === now.check ? "on" : "",
+            title: help,
+            text: label,
+            onclick: () => setSetting("check", value),
+          }),
+        ),
+      );
+      continue;
+    }
     seg.replaceChildren(
       ...MODES.map((mode) =>
         el("button", {
@@ -300,7 +325,7 @@ function renderSettings() {
 }
 
 async function setSetting(key, value) {
-  localStorage.setItem(`rewind.${key}`, value);
+  localStorage.setItem(`rewind.${key}`, String(value));
   if (state.current && state.info) {
     state.info = { ...state.info, [key]: value };
     try {

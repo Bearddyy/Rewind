@@ -13,7 +13,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from rewind import theme
+from rewind import copilot, theme
 from rewind.config import THINKING_LEVELS, ModelProfile, Settings, Thinking
 from rewind.engine import (
     REFLECTION_TAG,
@@ -39,7 +39,6 @@ from rewind.messages import (
     joined_text,
 )
 from rewind.plugins import load_plugins
-from rewind.provider import list_models
 from rewind.session import CutEntry, Entry, MessageEntry, Session
 from rewind.store import SessionInfo, SessionLocked, SessionStore
 from rewind.tools.rewind import SUMMARY_TAG
@@ -384,15 +383,19 @@ async def amain(args: argparse.Namespace) -> int:
             model=args.model,
             thinking=args.thinking or "auto",
         )
-    if info.model:
-        main = replace(main, model=info.model)
+    default = main  # the endpoint's own default; a chat may pick another model
+    try:
+        main = copilot.resolve(default, settings.data_dir, info.model)
+    except copilot.CopilotError as exc:
+        out(theme.paint(f"[error] {exc}", theme.ACCENT_INK))
+        return 1
     try:
         lock = store.hold(info.id)
     except SessionLocked as exc:
         out(theme.paint(f"[error] {exc}", theme.ACCENT_INK))
         return 1
     try:
-        return await _session_main(args, store, info, cwd, main, settings)
+        return await _session_main(args, store, info, cwd, main, default, settings)
     finally:
         os.close(lock)
 
@@ -403,6 +406,7 @@ async def _session_main(
     info: SessionInfo,
     cwd: Path,
     main: ModelProfile,
+    default: ModelProfile,
     settings: Settings,
 ) -> int:
     load_plugins(cwd)
@@ -425,6 +429,7 @@ async def _session_main(
             memory=info.memory,
             skills=info.skills,
             thinking=info.thinking,
+            reflect=info.check,
         ),
         session=session,
     )
@@ -450,7 +455,7 @@ async def _session_main(
         out(
             theme.paint(
                 "@file.png attaches an image · /rewound [n] or Ctrl+O shows what a rewind removed"
-                " · /model [id], /think [level], /memory, /skills [learn|use|off]"
+                " · /model [id], /think [level], /check [on|off], /memory, /skills [learn|use|off]"
                 " · /exit or Ctrl+D quits"
                 " · Ctrl+C interrupts a turn",
                 theme.MUTED,
@@ -486,25 +491,29 @@ async def _session_main(
                 continue
             if command == "/model":
                 wanted = rest.strip()
-                try:
-                    models = await list_models(main.base_url, main.api_key)
-                except Exception as exc:
-                    out(theme.paint(f"[error] listing models: {exc}", theme.ACCENT_INK))
-                    models = []
+                models, errors = await copilot.available_models(default, settings.data_dir)
+                for error in errors:
+                    out(theme.paint(f"[error] listing models: {error}", theme.ACCENT_INK))
                 if wanted:
                     matches = [m for m in models if m.id == wanted] or [
                         m for m in models if wanted in m.id
                     ]
                     if len(matches) == 1 or not models:
                         chosen = matches[0].id if matches else wanted
+                        try:
+                            profile = copilot.resolve(default, settings.data_dir, chosen)
+                        except copilot.CopilotError as exc:
+                            out(theme.paint(f"[error] {exc}", theme.ACCENT_INK))
+                            continue
                         info = info.model_copy(update={"model": chosen})
                         store.save(info)
-                        engine.set_model(model=chosen)
+                        engine.set_model(profile=profile)
                         out(theme.paint(f"model {chosen}", theme.CYAN))
                         continue
                     out(theme.paint(f"{wanted!r} matches {len(matches)} models", theme.ACCENT))
+                chosen_id = info.model or default.model
                 for m in models:
-                    mark = "▓" if m.id == engine.config.model.model else " "
+                    mark = "▓" if m.id == chosen_id else " "
                     loaded = theme.paint(" ● loaded", theme.CYAN) if m.loaded else ""
                     out(f"{mark} {m.id}{loaded}")
                     if m.name:
@@ -518,6 +527,14 @@ async def _session_main(
                     engine.set_model(thinking=level)
                 levels = ", ".join(THINKING_LEVELS)
                 out(theme.paint(f"thinking {info.thinking} ({levels})", theme.MUTED))
+                continue
+            if command == "/check":
+                if rest.strip() in ("on", "off"):
+                    info = info.model_copy(update={"check": rest.strip() == "on"})
+                    store.save(info)
+                    engine.config = replace(engine.config, reflect=info.check)
+                state = "on" if info.check else "off"
+                out(theme.paint(f"end-of-turn rewind check {state} (on or off)", theme.MUTED))
                 continue
             if command in ("/memory", "/skills"):
                 key, wanted = command[1:], rest.strip()
@@ -548,7 +565,28 @@ async def _session_main(
         sys.stdout.write(theme.reset())
 
 
+def login_main(argv: list[str]) -> int:
+    """``rewind login copilot``: GitHub's device flow; the token goes in the data folder."""
+    if argv != ["copilot"]:
+        print("usage: rewind login copilot")
+        return 2
+
+    def show(url: str, code: str) -> None:
+        print(f"Open {url} and enter {theme.paint(code, theme.CYAN)} (waiting…)", flush=True)
+
+    try:
+        token = asyncio.run(copilot.device_login(show))
+    except copilot.CopilotError as exc:
+        print(theme.paint(f"[error] {exc}", theme.ACCENT_INK))
+        return 1
+    path = copilot.save_token(Settings.from_env().data_dir, token)
+    print(f"Logged in. Token saved to {path}; models appear as copilot/<id>.")
+    return 0
+
+
 def main() -> None:
+    if sys.argv[1:2] == ["login"]:
+        sys.exit(login_main(sys.argv[2:]))
     if sys.argv[1:2] == ["web"]:
         web_main(build_web_parser().parse_args(sys.argv[2:]))
         return

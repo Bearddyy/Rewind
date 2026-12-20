@@ -35,6 +35,8 @@ class SessionInfo(BaseModel):
     model: str | None = None
     """Model id on the endpoint; None: the default."""
     thinking: Thinking = "auto"
+    check: bool = True
+    """The end-of-turn rewind check (a background request after each turn)."""
 
 
 class SessionLocked(RuntimeError):
@@ -65,6 +67,7 @@ class SessionStore:
         skills: Mode = "learn",
         model: str | None = None,
         thinking: Thinking = "auto",
+        check: bool = True,
     ) -> SessionInfo:
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         now = _now()
@@ -78,6 +81,7 @@ class SessionStore:
             skills=skills,
             model=model,
             thinking=thinking,
+            check=check,
         )
         self.save(info)
         return info

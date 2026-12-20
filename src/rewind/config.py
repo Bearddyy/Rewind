@@ -35,6 +35,12 @@ class ModelProfile:
     api_key: str | None = None
     params: Mapping[str, Any] = field(default_factory=dict[str, Any])
     send_reasoning: bool = True
+    kind: Literal["openai", "copilot"] = "openai"
+    """copilot: GitHub Copilot's API (extra headers; see :mod:`rewind.copilot`)."""
+
+    def same_endpoint(self, other: ModelProfile) -> bool:
+        mine = (self.kind, self.base_url, self.api_key)
+        return mine == (other.kind, other.base_url, other.api_key)
 
 
 @dataclass(frozen=True)
