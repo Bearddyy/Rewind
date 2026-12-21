@@ -164,3 +164,11 @@ def test_rewinds_arrive_as_folds(tmp_path: Path) -> None:
     # the user's message, the fold, the short rewind call, its note, the reply
     assert [i["type"] for i in items] == ["message", "fold", "message", "message", "message"]
     assert snapshot["saved"] == cut["saved"]
+
+
+def test_static_files_are_revalidated(tmp_path: Path) -> None:
+    app = create_app(config(tmp_path, FakeProvider([])))
+    with TestClient(app) as client:
+        response = client.get("/static/style.css")
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-cache"

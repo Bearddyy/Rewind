@@ -22,6 +22,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
+from starlette.types import Scope
 
 from rewind import copilot
 from rewind.agents import (
@@ -57,6 +58,18 @@ from rewind.session import CutEntry, Entry, MessageEntry, Session
 from rewind.store import SessionInfo, SessionLocked, SessionStore
 
 STATIC = Path(__file__).with_name("static")
+
+
+class _Revalidated(StaticFiles):
+    """Static files the browser must revalidate (cheap: ETag) before each use, so an
+    update shows up at once instead of after a heuristic cache lifetime."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 TITLE_CHARS = 60
 
 
@@ -665,7 +678,7 @@ def create_app(config: ServerConfig) -> Starlette:
         Route("/api/sessions/{session_id}/interrupt", interrupt, methods=["POST"]),
         Route("/api/sessions/{session_id}/events", events, methods=["GET"]),
         Route("/api/sessions/{session_id}/agents/{agent_id}/stop", stop_agent, methods=["POST"]),
-        Mount("/static", StaticFiles(directory=STATIC), name="static"),
+        Mount("/static", _Revalidated(directory=STATIC), name="static"),
     ]
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.manager = manager
