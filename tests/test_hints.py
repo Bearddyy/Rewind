@@ -165,7 +165,7 @@ def test_work_hint_fires_each_time_work_passes_the_threshold(tmp_path: Path) -> 
     # ~90 tokens a step: a hint past 150, then (doubled) past 300
     assert ["tokens of work" in h for h in given] == [False, True, False, True]
     user_id = engine.session.view[0].id
-    assert f"tokens of work since {user_id}. Perhaps rewind" in given[1]
+    assert f"tokens of work since {user_id}. Consider rewinding when" in given[1]
 
 
 def test_nudge_replaces_the_work_hint(tmp_path: Path) -> None:

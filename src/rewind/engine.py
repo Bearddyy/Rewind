@@ -80,8 +80,8 @@ DETOUR_HINT = (
     'e.g. the exact command>").'
 )
 WORK_HINT = (
-    "~{size} tokens of work since {point}. Perhaps rewind and summarise what you have: "
-    'rewind(to="{point}", summary="<what is done and how, what you found, what is left>").'
+    "~{size} tokens of work since {point}. "
+    "Consider rewinding when you have completed your current (sub)task."
 )
 INSTRUCTION_LINE = "\nLast user instruction: {text}"
 INSTRUCTION_HEAD = 200
