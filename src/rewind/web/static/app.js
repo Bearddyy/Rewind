@@ -11,6 +11,7 @@ const state = {
   info: null,
   items: [], // the context, with what rewinds removed folded in place
   saved: 0, // estimated tokens rewinds have taken out of the context
+  context: 0, // roughly how big the context is now
   freshFold: null, // id of the fold the latest live rewind made (it glitches)
   openFolds: new Set(),
   running: false,
@@ -210,12 +211,20 @@ function renderHeader() {
   $("#cwd").textContent = state.info?.cwd || "";
   $("#chat-menu").hidden = !state.current;
   if (!state.current) $("#chat-actions").hidden = true;
+  renderSaved();
+  renderSettings();
+}
+
+function renderSaved() {
   const saved = $("#saved");
   saved.hidden = !state.current;
-  const text = `⟲ ${tokens(Math.max(0, state.saved))} saved`;
+  const short = (n) => (n >= 10000 ? `${Math.round(n / 1000)}k` : tokens(n)); // fits a phone header
+  const text = `${short(state.context)} ctx · ⟲ ${short(Math.max(0, state.saved))} saved`;
   saved.textContent = text;
   saved.dataset.text = text;
-  renderSettings();
+  saved.title =
+    "ctx: how big the context is now (the last request's prompt tokens plus an estimate since). " +
+    "saved: estimated tokens rewinds have taken out, net of their summaries.";
 }
 
 // Per-chat settings: model, thinking, memory and skills. Without a chat open,
@@ -960,6 +969,7 @@ function openSession(id) {
   state.editing = null;
   state.items = [];
   state.saved = 0;
+  state.context = 0;
   state.freshFold = null;
   state.openFolds = new Set();
   state.reflecting = false;
@@ -1003,6 +1013,7 @@ function handle(event) {
       state.live = null;
       state.items = event.items;
       state.saved = event.saved;
+      state.context = event.context || 0;
       state.reflecting = event.reflecting;
       state.reviewing = event.reviewing;
       state.agents = new Map((event.agents || []).map((a) => [a.id, agentFrom(a)]));
@@ -1017,13 +1028,16 @@ function handle(event) {
     case "entry":
       if (event.entry.message.role === "assistant") state.live = null;
       state.items.push(event.entry);
+      state.context = event.context ?? state.context;
       if (event.entry.message.role === "tool") state.activeTool = null;
       renderTranscript();
       renderStatus();
+      renderSaved();
       break;
     case "cut": {
       state.items = applyCut(state.items, event);
       state.saved = event.saved;
+      state.context = event.context ?? state.context;
       if (event.fold) {
         state.freshFold = event.fold.id; // an undone question folds nothing and changes nothing
         glitch();

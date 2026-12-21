@@ -164,6 +164,13 @@ def test_rewinds_arrive_as_folds(tmp_path: Path) -> None:
     # the user's message, the fold, the short rewind call, its note, the reply
     assert [i["type"] for i in items] == ["message", "fold", "message", "message", "message"]
     assert snapshot["saved"] == cut["saved"]
+    # each entry and cut carries the context size; the cut changes it by the fold's net saving
+    sizes = [e["context"] for e in events if e["type"] in ("entry", "cut")]
+    assert all(isinstance(n, int) and n > 0 for n in sizes)
+    assert snapshot["context"] == sizes[-1]
+    (before, *_) = [e for e in reversed(events[: events.index(cut)]) if e["type"] == "entry"]
+    assert isinstance(before["context"], int) and isinstance(cut["context"], int)
+    assert cut["context"] == before["context"] - fold["saved"]
 
 
 def test_static_files_are_revalidated(tmp_path: Path) -> None:
