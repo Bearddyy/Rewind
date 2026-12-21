@@ -537,9 +537,37 @@ def login_main(argv: list[str]) -> int:
     return 0
 
 
+def restart_main(argv: list[str]) -> int:
+    """``rewind restart [URL]``: restart ``rewind web`` once no chat is busy (from a chat's
+    shell the server's address is in ``REWIND_WEB_URL``)."""
+    import httpx
+
+    url = argv[0] if argv else os.environ.get("REWIND_WEB_URL")
+    if len(argv) > 1 or not url:
+        print("usage: rewind restart [URL]  (in a chat of rewind web, the URL is known)")
+        return 2
+    try:
+        response = httpx.post(f"{url.rstrip('/')}/api/restart", timeout=10)
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        print(f"[error] {url}: {exc}")
+        return 1
+    waiting = response.json().get("waiting_for", [])
+    if waiting:
+        print(
+            f"Restarting once no chat is busy (waiting for {len(waiting)}; "
+            "that includes this chat if you're in one)."
+        )
+    else:
+        print("Restarting now.")
+    return 0
+
+
 def main() -> None:
     if sys.argv[1:2] == ["login"]:
         sys.exit(login_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["restart"]:
+        sys.exit(restart_main(sys.argv[2:]))
     if sys.argv[1:2] == ["web"]:
         web_main(build_web_parser().parse_args(sys.argv[2:]))
         return

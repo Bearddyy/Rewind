@@ -1050,6 +1050,9 @@ function handle(event) {
     case "learned":
       toast(`◆ ${event.text}`);
       break;
+    case "restarting":
+      toast("◆ server restarting once nothing is running; this page reconnects by itself");
+      break;
     case "queued":
       state.queued = event.messages;
       renderQueued();

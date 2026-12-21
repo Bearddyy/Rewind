@@ -11,6 +11,8 @@ import asyncio
 import contextlib
 import json
 import os
+import shlex
+import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -279,6 +281,31 @@ class ServerConfig:
     default_cwd: Path
     model: ModelProfile
     provider_factory: ProviderFactory = OpenAICompatible.from_profile
+    system_prompt: str | None = None
+    """The chats' main prompt, if not the default (``serve`` adds the restart line)."""
+
+
+RESTART_LINE = (
+    "\n- You run inside Rewind.'s web server, from its source at {root}. After changing that "
+    "code, run `{command}` (bash) to load it: it restarts once no chat is busy, so after "
+    "your reply. Say so in your reply."
+)
+
+
+def restart_command() -> str:
+    """How a chat's shell runs ``rewind restart`` (the script may not be on its PATH)."""
+    script = Path(sys.argv[0])
+    if script.name == "rewind" and script.is_file():
+        return f"{shlex.quote(str(script.resolve()))} restart"
+    return f"{shlex.quote(sys.executable)} -m rewind.cli restart"
+
+
+def source_root() -> Path | None:
+    """Rewind.'s source checkout if it runs from one (an editable install), else None."""
+    import rewind
+
+    root = Path(rewind.__file__).resolve().parents[2]
+    return root if (root / "pyproject.toml").is_file() and (root / "src").is_dir() else None
 
 
 class ChatManager:
@@ -287,6 +314,39 @@ class ChatManager:
         self.store = SessionStore(config.settings.data_dir)
         self.chats: dict[str, Chat] = {}
         self._opening = asyncio.Lock()
+        self.restart_due = False
+        """A restart was asked for: it happens once :meth:`busy` is empty."""
+        self.shutdown: Callable[[], None] = lambda: None
+        """Set by ``serve``: stop the server (it then re-executes itself)."""
+        self._restarting: asyncio.Task[None] | None = None
+
+    def busy(self) -> list[str]:
+        """Chats with something going on: a turn, an end-of-turn check, a background
+        review, queued messages or a sub-agent still running."""
+        return [
+            chat.info.id
+            for chat in self.chats.values()
+            if chat.running
+            or chat.engine.reflecting
+            or chat.engine.reviewing
+            or chat.engine.queued
+            or any(a.status not in ENDED for a in chat.engine.agents.agents.values())
+        ]
+
+    def request_restart(self) -> list[str]:
+        """Restart once nothing is busy; returns what it waits for."""
+        waiting = self.busy()
+        if not self.restart_due:
+            self.restart_due = True
+            for chat in self.chats.values():
+                chat.broadcast({"type": "restarting"})
+            self._restarting = asyncio.create_task(self._restart_when_idle())
+        return waiting
+
+    async def _restart_when_idle(self) -> None:
+        while self.busy():
+            await asyncio.sleep(1)
+        self.shutdown()
 
     async def open(self, session_id: str) -> Chat:
         async with self._opening:
@@ -305,6 +365,7 @@ class ChatManager:
                 engine = Engine(
                     EngineConfig(
                         model=profile,
+                        system_prompt=self.config.system_prompt,
                         thinking=info.thinking,
                         reflect=info.check,
                         cwd=Path(info.cwd),
@@ -592,6 +653,10 @@ def create_app(config: ServerConfig) -> Starlette:
             await manager.send(chat, edited)
         return _json({"ok": True})
 
+    async def restart(_: Request) -> Response:
+        waiting = manager.request_restart()
+        return _json({"ok": True, "waiting_for": waiting})
+
     async def cancel_queued(request: Request) -> Response:
         chat = await _chat(request)
         if isinstance(chat, Response):
@@ -666,6 +731,7 @@ def create_app(config: ServerConfig) -> Starlette:
         Route("/sw.js", service_worker),
         Route("/manifest.webmanifest", manifest),
         Route("/api/models", get_models, methods=["GET"]),
+        Route("/api/restart", restart, methods=["POST"]),
         Route("/api/sessions", list_sessions, methods=["GET"]),
         Route("/api/sessions", create_session, methods=["POST"]),
         Route("/api/sessions/{session_id}", patch_session, methods=["PATCH"]),
@@ -698,9 +764,27 @@ def _sse(event: dict[str, Any]) -> str:
 
 
 def serve(config: ServerConfig, host: str, port: int) -> None:
+    """Run the server. ``rewind restart`` (``POST /api/restart``) stops it once no chat is
+    busy, and it re-executes itself with the same command line (under systemd too: it
+    keeps its process)."""
     import uvicorn
 
+    from rewind import prompts
+
+    root = source_root()
+    if root is not None and config.system_prompt is None:
+        line = RESTART_LINE.format(root=root, command=restart_command())
+        config = replace(config, system_prompt=prompts.MAIN + line)
+    local = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    os.environ["REWIND_WEB_URL"] = f"http://{local}:{port}"  # for `rewind restart` in chats
+    app = create_app(config)
     # Event streams never end on their own; without a timeout Ctrl+C would hang.
-    uvicorn.run(
-        create_app(config), host=host, port=port, log_level="warning", timeout_graceful_shutdown=2
+    server = uvicorn.Server(
+        uvicorn.Config(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=2)
     )
+    manager: ChatManager = app.state.manager
+    manager.shutdown = lambda: setattr(server, "should_exit", True)
+    server.run()
+    if manager.restart_due:
+        sys.stdout.flush()
+        os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])  # as it was run
