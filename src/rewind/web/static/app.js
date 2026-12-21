@@ -1125,6 +1125,16 @@ async function renameChat() {
   await loadSessions();
 }
 
+async function restartChat() {
+  if (!state.current) return;
+  try {
+    await api("POST", `/api/sessions/${state.current}/restart`);
+    window.location.reload();
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
 async function archiveChat() {
   if (!state.current) return;
   if (!confirm(`Archive "${state.info?.title || "untitled"}"? It moves to sessions/archive.`)) return;
@@ -1285,7 +1295,7 @@ $("#chat-actions").addEventListener("click", (event) => {
   const action = event.target.closest("[data-action]")?.dataset.action;
   if (!action) return;
   $("#chat-actions").hidden = true;
-  ({ rename: renameChat, archive: archiveChat, delete: deleteChat })[action]();
+  ({ rename: renameChat, restart: restartChat, archive: archiveChat, delete: deleteChat })[action]();
 });
 $("#settings-chip").addEventListener("click", (event) => {
   event.stopPropagation();

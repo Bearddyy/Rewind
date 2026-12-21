@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from rewind.browser import BrowserService
 from rewind.messages import AssistantMessage, ContentPart, Message, ToolCall, text_parts
 from rewind.provider import ToolSchema
 from rewind.session import MessageEntry, Session
@@ -88,6 +89,11 @@ class ToolContext(Protocol):
     @property
     def data_dir(self) -> Path:
         """Per-session scratch directory (saved outputs and the like)."""
+        ...
+
+    @property
+    def browser(self) -> BrowserService:
+        """The browsing session shared by this chat and its sub-agents."""
         ...
 
     @property

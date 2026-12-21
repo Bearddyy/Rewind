@@ -10,8 +10,10 @@ is just importing it. Sources, in order:
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import os
+import pkgutil
 import sys
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -20,6 +22,21 @@ from pathlib import Path
 def plugin_dirs(cwd: Path) -> list[Path]:
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return [config / "rewind" / "tools", cwd / ".rewind" / "tools"]
+
+
+def reload_tools(cwd: Path) -> list[str]:
+    """Reload built-in and external tools after the web UI requests a restart."""
+    import rewind.tools as package
+
+    for module in pkgutil.iter_modules(package.__path__):
+        if module.name in {"base", "_kernel"}:
+            continue
+        fullname = f"{package.__name__}.{module.name}"
+        if fullname in sys.modules:
+            importlib.reload(sys.modules[fullname])
+        else:
+            importlib.import_module(fullname)
+    return load_plugins(cwd)
 
 
 def load_plugins(cwd: Path) -> list[str]:

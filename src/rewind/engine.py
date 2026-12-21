@@ -23,6 +23,7 @@ from typing import Any, Literal, cast
 
 from rewind import copilot, episodes, prompts
 from rewind.agents import ENDED, NOTE_TAG, AgentPool, SubAgent, notes
+from rewind.browser import BrowserService
 from rewind.config import ModelProfile, Thinking
 from rewind.history import REFLECTION_TAG
 from rewind.learning import MemoryStore, Mode, SkillStore
@@ -274,6 +275,10 @@ class _StepContext:
         return self._engine.data_dir
 
     @property
+    def browser(self) -> BrowserService:
+        return self._engine.browser
+
+    @property
     def home(self) -> Path:
         return self._engine.config.home
 
@@ -348,6 +353,7 @@ class Engine:
         tools: ToolSet | None = None,
         provider_factory: ProviderFactory = OpenAICompatible.from_profile,
         pool: AgentPool | None = None,
+        browser: BrowserService | None = None,
     ) -> None:
         self.config = config
         self.agents = pool or AgentPool()
@@ -386,6 +392,8 @@ class Engine:
             self.data_dir = self.session.path.with_suffix("")
         else:
             self.data_dir = config.home / "scratch" / new_id()
+        self.browser = browser or BrowserService(self.data_dir / "browser")
+        self._owns_browser = browser is None
 
     # -- public --------------------------------------------------------------
 
@@ -560,6 +568,7 @@ class Engine:
             tools=ToolSet.from_registry(names, exclude=("rewind_turn",)),  # it has no check
             provider_factory=self._provider_factory,
             pool=self.agents,
+            browser=self.browser,
         )
         return self.agents.start(self, child, prompt, background=background)
 
@@ -792,6 +801,7 @@ class Engine:
             session=Session.fork(snapshot, path),
             tools=self.tools,  # shared: only memory and skill tools run, and they hold no state
             provider_factory=lambda _: provider,
+            browser=self.browser,
         )
         fork.learned = self.learned  # the same system prompt, so the prompt cache holds
         saved: list[str] = []
@@ -1049,6 +1059,8 @@ class Engine:
             with contextlib.suppress(asyncio.CancelledError):
                 await review
         await self.tools.aclose()
+        if self._owns_browser:
+            await self.browser.aclose()
         await self.provider.aclose()
         for provider in self._retired:
             await provider.aclose()

@@ -1,6 +1,6 @@
 """Built-in tools. Importing this package registers them."""
 
-from rewind.tools import agent, bash, files, learning, outputs, python, rewind
+from rewind.tools import agent, bash, browser, files, learning, outputs, python, rewind
 from rewind.tools.base import (
     FileTouch,
     Tool,
@@ -22,6 +22,7 @@ __all__ = [
     "ToolSet",
     "agent",
     "bash",
+    "browser",
     "files",
     "learning",
     "outputs",

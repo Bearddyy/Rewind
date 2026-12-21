@@ -19,6 +19,10 @@ _TOOLS = """\
 - bash runs shell commands. read, edit and write work on files; edit replaces exact text \
 that must match the file once, so read a file before editing it if you are not sure of its \
 exact contents. python is a persistent interpreter for calculations, data and scripts. \
+browser browses the web with a persistent Chromium profile shared by this chat. Use \
+browser(action="open", url="https://...") for JavaScript pages, fetch for an HTTP-first \
+request, or search for DuckDuckGo results. browser(action="pause") ends the turn while \
+leaving a CAPTCHA page open; after the user solves it, use browser(action="resume"). \
 agent offloads a self-contained task to a sub-agent. It doesn't get your context, only the \
 prompt you write, so put everything it needs there. With wait=false it runs in the \
 background and its result comes to you when it ends. agents lists, waits for, \

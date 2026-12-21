@@ -54,7 +54,7 @@ from rewind.engine import (
 from rewind.history import Timeline
 from rewind.learning import Mode
 from rewind.messages import ImagePart, UserMessage, joined_text
-from rewind.plugins import load_plugins
+from rewind.plugins import load_plugins, reload_tools
 from rewind.provider import OpenAICompatible
 from rewind.session import CutEntry, Entry, MessageEntry, Session
 from rewind.store import SessionInfo, SessionLocked, SessionStore
@@ -409,6 +409,16 @@ class ChatManager:
         await chat.engine.aclose()
         os.close(chat.lock_fd)
 
+    async def restart(self, session_id: str) -> Chat:
+        """Recreate an idle chat's engine so newly installed tools are loaded."""
+        chat = self.chats.get(session_id)
+        if chat is not None and chat.running:
+            raise RuntimeError("wait for the turn to end before restarting")
+        info = chat.info if chat is not None else self.store.get(session_id)
+        reload_tools(Path(info.cwd))
+        await self.close(session_id)
+        return await self.open(session_id)
+
     async def close_all(self) -> None:
         for session_id in list(self.chats):
             await self.close(session_id)
@@ -580,6 +590,18 @@ def create_app(config: ServerConfig) -> Starlette:
             chat.broadcast({"type": "info", "info": info.model_dump()})
         return _json(manager.summary(info))
 
+    async def restart_session(request: Request) -> Response:
+        session_id = request.path_params["session_id"]
+        try:
+            await manager.restart(session_id)
+        except KeyError:
+            return _error("no such session", 404)
+        except SessionLocked as exc:
+            return _error(str(exc), 423)
+        except RuntimeError as exc:
+            return _error(str(exc), 409)
+        return _json({"ok": True, "restarted": session_id})
+
     async def archive_session(request: Request) -> Response:
         session_id = request.path_params["session_id"]
         try:
@@ -745,6 +767,7 @@ def create_app(config: ServerConfig) -> Starlette:
         Route("/api/sessions/{session_id}", patch_session, methods=["PATCH"]),
         Route("/api/sessions/{session_id}", delete_session, methods=["DELETE"]),
         Route("/api/sessions/{session_id}/archive", archive_session, methods=["POST"]),
+        Route("/api/sessions/{session_id}/restart", restart_session, methods=["POST"]),
         Route("/api/sessions/{session_id}/messages", post_message, methods=["POST"]),
         Route("/api/sessions/{session_id}/queue/{queue_id}", cancel_queued, methods=["DELETE"]),
         Route("/api/sessions/{session_id}/entries/{entry_id}", delete_entry, methods=["DELETE"]),

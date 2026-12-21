@@ -80,7 +80,35 @@ Configuration is by environment variable:
 | `REWIND_API_KEY` | none |
 | `REWIND_EDITOR_MODEL`, `REWIND_SELECTOR_MODEL` | same as `REWIND_MODEL` |
 | `REWIND_PYTHON` | a venv in the data directory, used by the `python` tool |
+| `REWIND_BROWSER_PROXY` | none; an HTTP(S) or SOCKS proxy URL for browser and fetch traffic |
+| `REWIND_BROWSER_HEADLESS` | automatic: visible when a desktop display is available |
+| `REWIND_BROWSER_TIMEOUT` | 30 seconds; between 1 and 300 |
+| `REWIND_BROWSER_ALLOW_PRIVATE` | 0; set to 1 to permit loopback, private, and link-local URLs |
 | `REWIND_DATA_DIR` | `$XDG_DATA_HOME/rewind` |
+
+### Web browsing
+
+The `browser` tool keeps one Chromium profile per chat, including cookies and login state.
+Use `browser(action="open", url="...")` for a real browser render, `fetch` for an HTTP-first
+request with browser fallback, or `search` for DuckDuckGo results. `pause` ends the current
+turn while leaving the page open; after solving a CAPTCHA in the visible browser window, ask
+for the next step and use `browser(action="resume")`. `status` and `close` inspect and stop
+the session without deleting its profile. The AI can also change routing without restarting
+Rewind: `browser(action="disable")`, `browser(action="enable")`, and
+`browser(action="configure", proxy="http://127.0.0.1:7890")`. Use an empty proxy string for
+direct/VPN routing. These per-chat settings are saved in the browser profile and restored when
+the chat is reopened.
+
+Set `REWIND_BROWSER_PROXY` to route both browser and HTTP fallback traffic through a proxy,
+for example `http://127.0.0.1:7890` or `socks5://127.0.0.1:1080`. Credentials can be included
+in the URL. A VPN needs no special setting: it routes the browser through the system network
+like other local processes. Non-public destinations are refused by default; set
+`REWIND_BROWSER_ALLOW_PRIVATE=1` when browsing a local network or test server. The first browser
+use requires Chromium, installed with `playwright install chromium`.
+
+In the web UI, **Chat options → restart Rewind** recreates the chat's engine to load newly
+installed tools or plugins. The conversation and browser settings are preserved. Restart is
+available when the chat is idle.
 
 In the plain REPL, `@image.png` attaches an image and Ctrl+C interrupts a turn.
 
@@ -170,8 +198,8 @@ rewrite the context once their step is complete. Optional hooks: `touches()`
 Plugins are loaded from `~/.config/rewind/tools/*.py`, `.rewind/tools/*.py` and
 the `rewind.tools` entry-point group.
 
-Built-ins: `bash`, `read`, `edit`, `write`, `python` (persistent notebook-style
-interpreter in its own environment), `agent` (offloads a task to a sub-agent,
+Built-ins: `bash`, `read`, `edit`, `write`, `browser` (persistent, proxy-aware web browsing),
+`python` (persistent notebook-style interpreter in its own environment), `agent` (offloads a task to a sub-agent,
 which gets only the prompt and, with `rewind`, a short Rewind brief), `agents`,
 `rewind` (picking it by name brings `rewind_points` and `rewind_turn`), `memory`,
 `skill_view`, `skill_manage`.

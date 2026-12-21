@@ -8,6 +8,7 @@ from helpers import FakeProvider, call, says
 from starlette.testclient import TestClient
 
 from rewind.config import ModelProfile, Settings
+from rewind.messages import UserMessage, joined_text
 from rewind.provider import Provider
 from rewind.store import SessionLocked, SessionStore
 from rewind.web.server import ChatManager, ServerConfig, create_app
@@ -96,6 +97,22 @@ def test_chat_turn_titles_and_locks(tmp_path: Path) -> None:
         SessionStore(tmp_path / "data").hold(info.id)
 
     asyncio.run(go())
+
+
+def test_restart_recreates_engine_and_preserves_conversation(tmp_path: Path) -> None:
+    app = create_app(config(tmp_path, FakeProvider([])))
+    with TestClient(app) as client:
+        chat = client.post("/api/sessions", json={}).json()
+        session_id = chat["id"]
+        assert client.post(f"/api/sessions/{session_id}/restart").status_code == 200
+        manager = app.state.manager
+        old_engine = manager.chats[session_id].engine
+        manager.chats[session_id].session.append(UserMessage.of("keep this"))
+        assert client.post(f"/api/sessions/{session_id}/restart").status_code == 200
+        new_chat = manager.chats[session_id]
+        assert new_chat.engine is not old_engine
+        assert any("keep this" in joined_text(m.content) for m in new_chat.session.messages())
+        assert 'data-action="restart"' in client.get("/").text
 
 
 def test_store_find(tmp_path: Path) -> None:
