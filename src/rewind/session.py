@@ -119,8 +119,10 @@ class Session:
         *,
         usage: Usage | None = None,
         tags: tuple[str, ...] = (),
+        entry_id: str | None = None,
     ) -> MessageEntry:
-        entry = MessageEntry(id=new_id(), message=message, usage=usage, tags=tags)
+        """Add a message; ``entry_id`` if its id was handed out before (a tool's result)."""
+        entry = MessageEntry(id=entry_id or new_id(), message=message, usage=usage, tags=tags)
         self._commit(entry)
         return entry
 

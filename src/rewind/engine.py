@@ -244,12 +244,18 @@ class _HintState:
 
 class _StepContext:
     def __init__(
-        self, engine: Engine, step: MessageEntry, call: ToolCall, actions: list[StepAction]
+        self,
+        engine: Engine,
+        step: MessageEntry,
+        call: ToolCall,
+        actions: list[StepAction],
+        result_id: str,
     ) -> None:
         self._engine = engine
         self._step = step
         self._call = call
         self._actions = actions
+        self._result_id = result_id
 
     @property
     def session(self) -> Session:
@@ -284,6 +290,10 @@ class _StepContext:
         message = self._step.message
         assert isinstance(message, AssistantMessage)
         return message
+
+    @property
+    def result_id(self) -> str:
+        return self._result_id
 
     def resolve(self, path: str) -> Path:
         return self._engine.resolve(path)
@@ -1070,6 +1080,8 @@ class Engine:
 
         actions: list[StepAction] = []
         logged: set[str] = set()
+        # each result's id, handed out before its tool runs so the tool can name it
+        result_ids = {item.call.id: new_id() for item in prepared}
         work_before = self._work_since_rewind(before=entry.id)
         self._hints.pending = ""
         try:
@@ -1089,14 +1101,19 @@ class Engine:
                     for listener in self._listeners:
                         listener(ToolStarted(item.call))
                 results = await asyncio.gather(
-                    *(self._execute(i, _StepContext(self, entry, i.call, actions)) for i in group)
+                    *(
+                        self._execute(
+                            i, _StepContext(self, entry, i.call, actions, result_ids[i.call.id])
+                        )
+                        for i in group
+                    )
                 )
                 done = [
                     (start + n, item, result)
                     for n, (item, result) in enumerate(zip(group, results, strict=True))
                 ]
                 start = end
-                self._log_results(done, prepared, logged, work_before, entry.id)
+                self._log_results(done, prepared, logged, work_before, entry.id, result_ids)
         except asyncio.CancelledError:
             for item in prepared:
                 if item.call.id not in logged:
@@ -1106,7 +1123,8 @@ class Engine:
                             name=item.call.name,
                             content=(TextPart(text="[interrupted by the user]"),),
                             is_error=True,
-                        )
+                        ),
+                        entry_id=result_ids[item.call.id],
                     )
             raise
 
@@ -1126,6 +1144,7 @@ class Engine:
         logged: set[str],
         work_before: int,
         step_id: str,
+        result_ids: Mapping[str, str],
     ) -> None:
         for index, item, result in done:
             tool_message = ToolMessage(
@@ -1141,7 +1160,7 @@ class Engine:
                 is_error=result.is_error,
             )
             tags = (INVALID_TAG,) if item.error else (TRANSIENT_TAG,) if result.transient else ()
-            self.session.append(tool_message, tags=tags)
+            self.session.append(tool_message, tags=tags, entry_id=result_ids[item.call.id])
             logged.add(item.call.id)
             for listener in self._listeners:
                 listener(ToolFinished(item.call, tool_message))

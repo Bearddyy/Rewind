@@ -1,6 +1,7 @@
 """Rewind hints (a [Rewind.] message after a step), the calls list in notes, the repeat warning."""
 
 import asyncio
+import re
 from pathlib import Path
 from typing import Any
 
@@ -205,7 +206,8 @@ def test_note_lists_calls_but_not_failed_ones(tmp_path: Path) -> None:
     asyncio.run(engine.run("go"))
     note = results(list(engine.session.messages()))[-1]
     assert note.startswith("Rewound: removed")
-    assert "Calls removed (results gone, effects remain): read(a.txt); bash(echo ok)" in note
+    calls = r"read\(a\.txt\) \[\w{8}\]; bash\(echo ok\) \[\w{8}\]"
+    assert re.search(rf"Calls removed \({re.escape(rewind_tool.CALLS_NOTE)}\): {calls}", note)
     assert "bad" not in note
 
 
@@ -272,7 +274,8 @@ def test_a_trim_stays_as_made_after_its_hint(tmp_path: Path) -> None:
     assert hints(provider)[0].startswith("[Rewind.] That output was ~")
     messages = engine.session.messages()
     assert shape(messages) == ["U", "A:bash", "T:bash", "U", "A:rewind", "T:rewind", "A"]
-    assert tool_text(messages[2]) == "[output removed from context] 50 lines of x"
+    trimmed = f"[output removed from context, id {engine.session.view[2].id}]"
+    assert tool_text(messages[2]) == f"{trimmed} 50 lines of x"
     hint = messages[3]
     assert isinstance(hint, UserMessage) and joined_text(hint.content) == hints(provider)[0]
     note = tool_text(messages[5])
@@ -313,8 +316,13 @@ def test_a_trim_puts_the_summary_in_the_first_result_only(tmp_path: Path) -> Non
     asyncio.run(engine.run("go"))
     messages = engine.session.messages()
     assert shape(messages) == ["U", "A:bash,bash", "T:bash", "T:bash", "A:rewind", "T:rewind", "A"]
-    assert tool_text(messages[2]) == "[output removed from context] two big outputs"
-    assert tool_text(messages[3]) == "[output removed from context] (summary above)"
+    view = engine.session.view
+    assert (
+        tool_text(messages[2]) == f"[output removed from context, id {view[2].id}] two big outputs"
+    )
+    assert (
+        tool_text(messages[3]) == f"[output removed from context, id {view[3].id}] (summary above)"
+    )
     kept = messages[4]
     assert isinstance(kept, AssistantMessage)
     assert kept.reasoning == "a" * 1700 + " ... " + "c" * 300

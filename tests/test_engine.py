@@ -169,7 +169,8 @@ def test_trim_last_alongside_next_call(tmp_path: Path) -> None:
     messages = engine.session.messages()
     # The trimming step stays as made, both calls and both results.
     assert shape(messages) == ["U", "A:bash", "T:bash", "A:rewind,bash", "T:rewind", "T:bash", "A"]
-    assert tool_text(messages[2]) == "[output removed from context] succeeded"
+    trimmed_id = engine.session.view[2].id
+    assert tool_text(messages[2]) == f"[output removed from context, id {trimmed_id}] succeeded"
     assert tool_text(messages[4]).startswith("Trimmed: removed ~")
     assert tool_text(messages[5]).strip() == "next"
 

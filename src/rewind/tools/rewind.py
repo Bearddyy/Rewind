@@ -37,12 +37,14 @@ KEY_TAG = "rewind-key:"
 TRUST_LINE = (
     "Only context changed. Trust the summary; don't redo the work unless something contradicts it."
 )
+CALLS_NOTE = "effects remain; read_tool_output(id) shows a result"
 HINT_TAG = "rewind-hint"
 TRIM_TAG = "trim"
 """On a trim's own result: the work count starts again after it."""
 """On the engine's ``[Rewind.]`` hint messages: user-role, but not the user (see ``is_hint``)."""
 HINT_PREFIX = "[Rewind.]"
-TRIMMED = "[output removed from context]"
+TRIMMED = "[output removed from context, id {id}]"
+"""A trimmed result's stand-in starts so; read_tool_output(id) brings the output back."""
 THINKING_HEAD = 1700
 THINKING_TAIL = 300
 """A kept rewind step keeps this much of its thinking, start and end, with "..." between."""
@@ -194,8 +196,12 @@ class Rewind(Tool[RewindParams]):
         step = ctx.step
         # The summary goes in the first result only; the others point to it.
         stand_ins = [
-            text_parts(f"{TRIMMED} {summary}" if n == 0 else f"{TRIMMED} (summary above)")
-            for n in range(len(result_ids))
+            text_parts(
+                f"{TRIMMED.format(id=rid)} {summary}"
+                if n == 0
+                else f"{TRIMMED.format(id=rid)} (summary above)"
+            )
+            for n, rid in enumerate(result_ids)
         ]
         placeholders = [ToolMessage(tool_call_id="", name="", content=c) for c in stand_ins]
         if (freed := saving(previous.results, placeholders)) < MIN_SAVING:
@@ -350,7 +356,7 @@ async def rewound_step(
     )
     calls = listed_calls(tools, removed)
     if calls:
-        notes.insert(0, "Calls removed (results gone, effects remain): " + calls)
+        notes.insert(0, f"Calls removed ({CALLS_NOTE}): " + calls)
     key = _step_key(removed)
     tags: tuple[str, ...] = (f"{KEY_TAG}{key}",) if key else ()
     repeats = 1 + _count_tag(log, tags[0]) if tags else 1
@@ -379,7 +385,9 @@ async def rewound_step(
 
 
 def listed_calls(tools: ToolSet, removed: Sequence[MessageEntry]) -> str:
-    """The removed tool calls in short form, for the note. Failed and rewind calls are left out."""
+    """The removed tool calls in short form, each with its result's id, for the note.
+    Failed and rewind calls are left out."""
+    results = {e.message.tool_call_id: e.id for e in removed if isinstance(e.message, ToolMessage)}
     shown: list[str] = []
     for entry in removed:
         message = entry.message
@@ -390,6 +398,8 @@ def listed_calls(tools: ToolSet, removed: Sequence[MessageEntry]) -> str:
             if tool is None or call.name in REWIND_TOOLS or not tool.listed_on_rewind:
                 continue
             described = _describe_call(call)
+            if call.id in results:
+                described += f" [{results[call.id]}]"
             if not shown or shown[-1] != described:
                 shown.append(described)
     if len(shown) > MAX_LISTED_CALLS:

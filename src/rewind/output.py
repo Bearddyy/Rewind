@@ -15,6 +15,7 @@ def clip_output(
     text: str,
     *,
     save_to: Path | None = None,
+    ref: str | None = None,
     max_lines: int = 200,
     max_chars: int = 20_000,
     head: int = 40,
@@ -23,7 +24,8 @@ def clip_output(
     max_line_chars: int = 2_000,
 ) -> str:
     """Return ``text`` unchanged if small; otherwise head + tail + error-looking
-    lines from the omitted middle, with the full text saved to ``save_to``."""
+    lines from the omitted middle, with the full text saved to ``save_to``. With
+    ``ref`` (the result's id), the note says how to read all of it."""
     lines = [
         line if len(line) <= max_line_chars else line[:max_line_chars] + " …[line clipped]"
         for line in text.splitlines()
@@ -40,6 +42,8 @@ def clip_output(
         save_to.parent.mkdir(parents=True, exist_ok=True)
         save_to.write_text(text, encoding="utf-8")
         where = f"; full output saved to {save_to}"
+    if ref is not None:
+        where = f'; read_tool_output("{ref}") reads all of it'
     out = [*lines[:head], f"… [{len(middle)} lines omitted{where}]"]
     if errors:
         out.append("[lines from the omitted part that look like errors or warnings:]")

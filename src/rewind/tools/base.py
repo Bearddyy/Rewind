@@ -106,6 +106,11 @@ class ToolContext(Protocol):
     @property
     def step_message(self) -> AssistantMessage: ...
 
+    @property
+    def result_id(self) -> str:
+        """The id this call's result will have in the log (``read_tool_output`` takes it)."""
+        ...
+
     def resolve(self, path: str) -> Path: ...
 
     def after_step(self, action: StepAction) -> None:

@@ -220,7 +220,9 @@ class Python(Tool[PythonParams]):
         if error:
             parts.append(str(error).rstrip("\n"))
         text = "\n".join(parts) or "[no output]"
-        text = clip_output(text, save_to=ctx.data_dir / "outputs" / f"{ctx.call.id}.log")
+        text = clip_output(
+            text, save_to=ctx.data_dir / "outputs" / f"{ctx.call.id}.log", ref=ctx.result_id
+        )
         return ToolResult.text(text, is_error=bool(error))
 
     async def rewind_replacement(self, removed: Sequence[MessageEntry]) -> list[Message]:

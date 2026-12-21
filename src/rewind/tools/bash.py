@@ -22,7 +22,11 @@ class Bash(Tool[BashParams]):
 
     async def run(self, args: BashParams, ctx: ToolContext) -> ToolResult:
         result = await ctx.sh(args.command, timeout=args.timeout)
-        text = clip_output(result.output, save_to=ctx.data_dir / "outputs" / f"{ctx.call.id}.log")
+        text = clip_output(
+            result.output,
+            save_to=ctx.data_dir / "outputs" / f"{ctx.call.id}.log",
+            ref=ctx.result_id,
+        )
         if result.timed_out:
             footer = f"[timed out after {args.timeout:g}s; process group killed]"
         elif result.exit_code:
