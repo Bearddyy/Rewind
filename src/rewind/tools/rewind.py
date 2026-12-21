@@ -38,6 +38,8 @@ TRUST_LINE = (
     "Only context changed. Trust the summary; don't redo the work unless something contradicts it."
 )
 HINT_TAG = "rewind-hint"
+TRIM_TAG = "trim"
+"""On a trim's own result: the work count starts again after it."""
 """On the engine's ``[Rewind.]`` hint messages: user-role, but not the user (see ``is_hint``)."""
 HINT_PREFIX = "[Rewind.]"
 TRIMMED = "[output removed from context]"
@@ -216,7 +218,12 @@ class Rewind(Tool[RewindParams]):
                         tags=(*old.tags, "trimmed"),
                     )
                 )
-            rest = list(view[first + len(result_ids) :])
+            rest = [
+                e.model_copy(update={"tags": (*e.tags, TRIM_TAG)})
+                if isinstance(e.message, ToolMessage) and e.message.tool_call_id == ctx.call.id
+                else e
+                for e in view[first + len(result_ids) :]
+            ]
             at = session.index(step.id) - first - len(result_ids)
             kept = rest[at]
             message = kept.message

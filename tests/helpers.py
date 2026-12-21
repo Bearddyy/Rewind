@@ -70,6 +70,7 @@ def make_engine(
     defaults: dict[str, Any] = {
         "reflect": reflect,
         "reflect_min_tokens": 0,
+        "trim_hint_tokens": 1000,  # small outputs keep the tests quick
         "memory": "off",
         "skills": "off",
     }

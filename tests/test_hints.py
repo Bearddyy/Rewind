@@ -279,6 +279,25 @@ def test_a_trim_stays_as_made_after_its_hint(tmp_path: Path) -> None:
     assert note.startswith("Trimmed: removed ~") and rewind_tool.TRUST_LINE in note
 
 
+def test_the_work_count_starts_again_after_a_trim(tmp_path: Path) -> None:
+    engine, _ = make_engine(
+        tmp_path,
+        [
+            lines(30),  # kept: the model chose to keep it, so it isn't counted again
+            lines(50),
+            says(call("rewind", to="trim_last", summary="50 lines of x")),
+            says(text="done"),
+        ],
+        trim_hints=False,
+        work_hint_tokens=0,
+    )
+    asyncio.run(engine.run("go"))
+    view = engine.session.view
+    trim_result = view[-2]
+    assert rewind_tool.TRIM_TAG in trim_result.tags
+    assert engine._work_start() == len(view) - 1  # pyright: ignore[reportPrivateUsage]
+
+
 def test_a_trim_puts_the_summary_in_the_first_result_only(tmp_path: Path) -> None:
     thinking = "a" * 1700 + "b" * 1000 + "c" * 300
     trim = AssistantMessage(

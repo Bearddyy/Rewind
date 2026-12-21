@@ -328,7 +328,7 @@ def test_engine_prompts_are_hidden_unless_shown(tmp_path: Path) -> None:
     app, engine, _ = fake(
         tmp_path,
         [
-            says(call("bash", command=f"yes {'x' * 99} | head -n 60")),  # a trim hint
+            says(call("bash", command=f"yes {'x' * 99} | head -n 190")),  # ~4.7k tokens: hint
             says(call("rewind", to="drop_work", summary="printed x")),  # taken: it stays
             says(text="done"),
         ],

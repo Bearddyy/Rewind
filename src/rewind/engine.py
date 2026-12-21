@@ -156,12 +156,11 @@ class EngineConfig:
     max_steps: int = 200
     depth: int = 0
     max_depth: int = 2
-    trim_hint_chars: int = 4000
-    trim_hint_lines: int = 150
+    trim_hint_tokens: int = 4000
     collapse_failed_calls: bool = True
     collapse_edit_episodes: bool = True
     trim_hints: bool = True
-    """Hint after large output (``trim_hint_chars`` / ``trim_hint_lines``) of these tools:"""
+    """Hint after output this large (estimated tokens) from these tools:"""
     trim_hint_tools: frozenset[str] = frozenset({"bash", "python"})
     """Command output; file reads are left alone (the model is usually about to use them)."""
     detour_hints: bool = True
@@ -179,7 +178,7 @@ class EngineConfig:
     """Stream replies when something is subscribed to the engine's events."""
     reflect: bool = True
     """After each turn, ask the model (in the background) whether to rewind it."""
-    reflect_min_tokens: int = 600
+    reflect_min_tokens: int = 2000
     """Skip the question for turns smaller than this (estimated tokens after the user's message)."""
     reflect_count_reasoning: bool = True
     """Count the model's reasoning towards ``reflect_min_tokens``."""
@@ -1151,7 +1150,6 @@ class Engine:
             ToolMessage(tool_call_id=item.call.id, name=item.call.name, content=result.content)
         )
         hint = ""
-        text = joined_text(result.content)
         if not result.is_error and hints.detour_start is not None and signature & hints.failed:
             hint = self._detour_hint(hints.detour_start, size)
             hints.detour_start, hints.failed = None, set()
@@ -1159,10 +1157,7 @@ class Engine:
             not hint
             and config.trim_hints
             and item.call.name in config.trim_hint_tools
-            and (
-                len(text) >= config.trim_hint_chars * hints.scale
-                or text.count("\n") >= config.trim_hint_lines * hints.scale
-            )
+            and size >= config.trim_hint_tokens * hints.scale
         ):
             hint = TRIM_HINT.format(size=_human(size))
         if not hint and last:
@@ -1227,13 +1222,14 @@ class Engine:
         return DETOUR_HINT.format(size=_human(size), point=view[start - 1].id)
 
     def _work_start(self, end: int | None = None) -> int:
-        """View index just after the user's latest message or the latest rewind (before
-        ``end``): where the work being counted starts."""
+        """View index just after the user's latest message or the latest rewind or trim
+        (before ``end``): where the work being counted starts. The model kept what came
+        before a rewind or trim, so it isn't counted again."""
         view = self.session.view
         for index in range((len(view) if end is None else end) - 1, -1, -1):
             entry = view[index]
             message = entry.message
-            rewound = rewind_tool.SUMMARY_TAG in entry.tags or (
+            rewound = bool({rewind_tool.SUMMARY_TAG, rewind_tool.TRIM_TAG} & set(entry.tags)) or (
                 isinstance(message, ToolMessage)
                 and message.name == "rewind"
                 and "synthetic" in entry.tags
