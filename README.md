@@ -1,11 +1,4 @@
-```
-░▒▓█ ██████╗ ███████╗██╗    ██╗██╗███╗   ██╗██████╗      █▓▒░
-     ██╔══██╗██╔════╝██║    ██║██║████╗  ██║██╔══██╗
-     ██████╔╝█████╗  ██║ █╗ ██║██║██╔██╗ ██║██║  ██║
-     ██╔══██╗██╔══╝  ██║███╗██║██║██║╚██╗██║██║  ██║
-     ██║  ██║███████╗╚███╔███╔╝██║██║ ╚████║██████╔╝██╗
-░▒▓█ ╚═╝  ╚═╝╚══════╝ ╚══╝╚══╝ ╚═╝╚═╝  ╚═══╝╚═════╝ ╚═╝ █▓▒░
-```
+![Rewind. splash screen](docs/images/rewind-splash.gif)
 
 # Rewind.
 
@@ -119,6 +112,11 @@ The view only ever changes by appending, or by a **cut**: remove everything from
 one entry to the end and append replacements. Cuts only touch the tail, so the
 prefix stays byte-identical and prompt caches keep working.
 
+![Context before and after a rewind](docs/images/rewind-context.gif)
+
+*Before is on the left; the rewound context is on the right. The original stays in
+the session log, while the model receives the smaller view.*
+
 Cuts made by the harness itself:
 
 - **Failed calls.** A step whose tool calls all failed validation (bad JSON, wrong
@@ -128,6 +126,43 @@ Cuts made by the harness itself:
   once the agent moves on, into one canonical edit computed from the file's
   before/after diff, plus a read of the final file if it read it. Failed edits
   and stale reads disappear; the agent's memory of the file is correct.
+
+![Failed tool calls and edit episodes](docs/images/rewind-tools.gif)
+
+Tool calls and edits are folded by default in the interface. The examples here are
+collapsed too; open them to inspect the original calls and results.
+
+<details>
+<summary>Failed tool call — folded by default</summary>
+
+```text
+before
+  assistant → bash {"cmd": "pytest"}
+  tool      → error: unexpected argument "cmd"
+  assistant → bash {"command": "pytest"}
+
+after
+  ▸ bash {"command": "pytest"}  # retry + result
+```
+
+</details>
+
+<details>
+<summary>Edit episode — folded by default</summary>
+
+```text
+before
+  read app.py
+  edit app.py
+  edit app.py
+  read app.py
+
+after
+  ▸ edit app.py   # canonical diff
+  ▸ read app.py   # final file
+```
+
+</details>
 
 Cuts made by the agent, with the `rewind` tool:
 
