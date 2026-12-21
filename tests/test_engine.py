@@ -6,7 +6,14 @@ from typing import Any
 
 from helpers import call, make_engine, says, shape, tool_text
 
-from rewind.messages import AssistantMessage, TextPart, ToolMessage, UserMessage, joined_text
+from rewind.messages import (
+    AssistantMessage,
+    ImagePart,
+    TextPart,
+    ToolMessage,
+    UserMessage,
+    joined_text,
+)
 
 
 def run[T](coro: Coroutine[Any, Any, T]) -> T:
@@ -272,17 +279,29 @@ def test_partial_read_episode_does_not_add_a_whole_file_read(tmp_path: Path) -> 
     assert shape(engine.session.messages()) == ["U", "A:edit", "T:edit", "A"]
 
 
-def test_read_gives_svg_source_and_refuses_unviewable_images(tmp_path: Path) -> None:
+def test_read_gives_svg_source_and_converts_other_images(tmp_path: Path) -> None:
+    from PIL import Image
+
     (tmp_path / "icon.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>\n')
-    (tmp_path / "icon.ico").write_bytes(b"\0\0\1\0" + bytes(60))
+    frames = [Image.new("RGB", (4, 4), colour) for colour in ("red", "blue")]
+    frames[0].save(tmp_path / "anim.gif", save_all=True, append_images=frames[1:])
+    (tmp_path / "broken.ico").write_bytes(b"\0\0\1\0" + bytes(60))
     engine, _ = make_engine(
         tmp_path,
-        [says(call("read", path="icon.svg"), call("read", path="icon.ico")), says(text="done")],
+        [
+            says(
+                call("read", path="icon.svg"),
+                call("read", path="anim.gif"),
+                call("read", path="broken.ico"),
+            ),
+            says(text="done"),
+        ],
     )
-    run(engine.run("look at the icons"))
-    svg, ico = [e.message for e in engine.session.view if isinstance(e.message, ToolMessage)]
+    run(engine.run("look at the images"))
+    svg, gif, ico = [e.message for e in engine.session.view if isinstance(e.message, ToolMessage)]
     assert all(isinstance(p, TextPart) for p in svg.content)
     assert "<svg" in tool_text(svg)
-    assert (
-        ico.is_error and "image/" in tool_text(ico) and "PNG, JPEG, GIF and WebP" in tool_text(ico)
-    )
+    (_, image) = gif.content
+    assert isinstance(image, ImagePart) and image.media_type == "image/png"
+    assert tool_text(gif) == "Image anim.gif (image/gif converted to PNG, first of 2 frames)"
+    assert ico.is_error and "could not be read as image/vnd.microsoft.icon" in tool_text(ico)

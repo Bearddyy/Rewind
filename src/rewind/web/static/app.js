@@ -1196,7 +1196,7 @@ async function shrink(file) {
   const bitmap = await createImageBitmap(file);
   const scale = Math.min(1, MAX_EDGE / Math.max(bitmap.width, bitmap.height));
   const keepPng = file.type === "image/png" && file.size < 600_000 && scale === 1;
-  if (keepPng || file.type === "image/gif") {
+  if (keepPng) {
     const data = await new Promise((resolve) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result.split(",")[1]);
@@ -1208,8 +1208,10 @@ async function shrink(file) {
   canvas.width = Math.round(bitmap.width * scale);
   canvas.height = Math.round(bitmap.height * scale);
   canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  const url = canvas.toDataURL("image/jpeg", 0.86);
-  return { media_type: "image/jpeg", data: url.split(",")[1] };
+  // a GIF (which model servers refuse) keeps its transparency as a PNG of its first frame
+  const type = file.type === "image/gif" ? "image/png" : "image/jpeg";
+  const url = canvas.toDataURL(type, 0.86);
+  return { media_type: type, data: url.split(",")[1] };
 }
 
 async function addFiles(files) {

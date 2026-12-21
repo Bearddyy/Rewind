@@ -8,7 +8,7 @@ from pathlib import Path
 from pydantic import Field
 
 from rewind.edits import EditError, Replacement, apply_edits
-from rewind.messages import ImagePart, TextPart, image_media_type
+from rewind.messages import TextPart, image_media_type, load_image
 from rewind.tools.base import FileTouch, Tool, ToolContext, ToolParams, ToolResult
 
 READ_MAX_CHARS = 60_000
@@ -52,16 +52,20 @@ class Read(Tool[ReadParams]):
         path = ctx.resolve(args.path)
         if not path.is_file():
             return ToolResult.error(f"{args.path}: no such file")
-        media_type = image_media_type(path)
-        if media_type is not None:
-            return ToolResult((TextPart(text=f"Image {args.path}"), ImagePart.from_path(path)))
+        if image_media_type(path) is not None:
+            try:
+                image, note = load_image(path)
+            except ValueError as exc:
+                return ToolResult.error(str(exc))
+            title = f"Image {args.path}" + (f" ({note})" if note else "")
+            return ToolResult((TextPart(text=title), image))
         data = path.read_bytes()
         if b"\0" in data[:8192]:
             kind = mimetypes.guess_type(path.name)[0]
             if kind is not None and kind.startswith("image/"):
                 return ToolResult.error(
-                    f"{args.path}: {kind} image ({len(data)} bytes); "
-                    "only PNG, JPEG, GIF and WebP images can be viewed"
+                    f"{args.path}: {kind} image ({len(data)} bytes); only PNG, JPEG, WebP, "
+                    "GIF, BMP, TIFF and ICO images can be viewed"
                 )
             return ToolResult.error(f"{args.path}: binary file ({len(data)} bytes)")
         text = data.decode("utf-8", errors="replace")

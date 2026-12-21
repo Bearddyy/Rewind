@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import mimetypes
 import uuid
@@ -39,24 +40,54 @@ class ImagePart(Frozen):
 
     @classmethod
     def from_path(cls, path: Path) -> ImagePart:
-        media_type = image_media_type(path)
-        if media_type is None:
-            raise ValueError(f"{path} is not a recognised image type")
-        return cls.from_bytes(path.read_bytes(), media_type)
+        return load_image(path)[0]
 
     @property
     def data_url(self) -> str:
         return f"data:{self.media_type};base64,{self.data}"
 
 
-SENDABLE_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
-"""Image formats vision models take; others (an SVG is XML text) are not sent as images."""
+SENDABLE_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
+"""Image formats sent to models as they are (llama.cpp's server refuses GIF)."""
+
+CONVERTED_IMAGE_TYPES = frozenset(
+    {"image/gif", "image/bmp", "image/tiff", "image/vnd.microsoft.icon", "image/x-icon"}
+)
+"""Image formats turned into PNG to be shown. Others, like SVG (XML text), are not images here."""
 
 
 def image_media_type(path: Path) -> str | None:
-    """The file's image type, if it is one a model can be shown."""
+    """The file's image type, if it is one a model can be shown (perhaps converted)."""
     media_type = mimetypes.guess_type(path.name)[0]
-    return media_type if media_type in SENDABLE_IMAGE_TYPES else None
+    if media_type in SENDABLE_IMAGE_TYPES or media_type in CONVERTED_IMAGE_TYPES:
+        return media_type
+    return None
+
+
+def load_image(path: Path) -> tuple[ImagePart, str | None]:
+    """The image as a model can be shown it, and a note if it had to be converted.
+
+    Raises ``ValueError`` if the file is not an image Rewind. can show.
+    """
+    media_type = image_media_type(path)
+    if media_type is None:
+        raise ValueError(f"{path.name} is not a PNG, JPEG, WebP, GIF, BMP, TIFF or ICO image")
+    data = path.read_bytes()
+    if media_type in SENDABLE_IMAGE_TYPES:
+        return ImagePart.from_bytes(data, media_type), None
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as source:
+            frames: int = getattr(source, "n_frames", 1)
+            out = io.BytesIO()
+            source.save(out, "PNG")  # the first frame
+    except Exception as exc:
+        raise ValueError(f"{path.name} could not be read as {media_type}: {exc}") from exc
+    note = f"{media_type} converted to PNG"
+    if frames > 1:
+        note += f", first of {frames} frames"
+    return ImagePart.from_bytes(out.getvalue(), "image/png"), note
 
 
 ContentPart = Annotated[TextPart | ImagePart, Field(discriminator="type")]
