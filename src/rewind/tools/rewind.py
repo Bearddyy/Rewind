@@ -47,12 +47,38 @@ _TO = (
     "(everything after the user's latest message), 'drop_last' (your previous tool step) or "
     "'trim_last' (the previous step's output only)."
 )
+SUMMARY_EXAMPLE = (
+    "e.g. 'Added retry to fetch() in client.py. Tests: cd api && uv run pytest "
+    "tests/test_client.py -> 12 passed.'"
+)
 _SUMMARY = (
     "Your only memory of what goes. Terse: results, facts you will need, what the user still "
     "wants. If you were asked to do or answer something, restate the answer. Your tool calls "
-    "are listed for you; their results are not. For trim_last, what you need from the output, "
-    "e.g. '47 passed; test_parse fails: KeyError id at parser.py:88'."
+    "are listed for you, shortened; their results are not. Keep what you will need again, "
+    f"such as commands and paths, {SUMMARY_EXAMPLE} For trim_last, what you need from the "
+    "output, e.g. '47 passed; test_parse fails: KeyError id at parser.py:88'."
 )
+MIN_SAVING = 100
+"""A rewind must free this many tokens more than its summary and note add, or it isn't made."""
+SKIPPED = (
+    "Not rewound: that would free ~{freed} tokens, but the summary and note add ~{added}. "
+    "Nothing changed; carry on."
+)
+
+
+def saving(removed: Sequence[MessageEntry], replacement: Sequence[Message | MessageEntry]) -> int:
+    """Estimated tokens a rewind frees: what goes, less what takes its place."""
+    added = sum(
+        estimate_tokens(m.message if isinstance(m, MessageEntry) else m) for m in replacement
+    )
+    return sum(estimate_tokens(e.message) for e in removed) - added
+
+
+def _skipped(freed: int, removed: Sequence[MessageEntry]) -> ToolResult:
+    """The result of a rewind not worth making (see ``MIN_SAVING``)."""
+    added = sum(estimate_tokens(e.message) for e in removed) - freed
+    text = SKIPPED.format(freed=freed + added, added=added)
+    return ToolResult(text_parts(text), transient=True)
 
 
 class RewindParams(ToolParams):
@@ -73,10 +99,14 @@ class Rewind(Tool[RewindParams]):
     companions = ("rewind_points", "rewind_turn")
 
     async def run(self, args: RewindParams, ctx: ToolContext) -> ToolResult:
-        return self.rewind(args.to, args.summary, ctx, ctx.call)
+        return await self.rewind(args.to, args.summary, ctx, ctx.call)
 
-    def rewind(self, to: str, summary: str, ctx: ToolContext, call: ToolCall) -> ToolResult:
-        """Do the rewind; ``call`` is how the rewinding call is kept in the context."""
+    async def rewind(self, to: str, summary: str, ctx: ToolContext, call: ToolCall) -> ToolResult:
+        """Do the rewind; ``call`` is how the rewinding call is kept in the context.
+
+        One that would free less than it adds (``MIN_SAVING``) isn't made: the call
+        gets a transient result, dropped once the model moves on.
+        """
         to = to.strip()
         view = ctx.session.view
         current = ctx.session.index(ctx.step.id)
@@ -98,19 +128,22 @@ class Rewind(Tool[RewindParams]):
         removed = list(view[cut:current])
         step = ctx.step
         stop = cut <= turn_start(view, current)
+        replacement = await rewound_step(
+            ctx.tools,
+            removed,
+            step,
+            call,
+            summary,
+            to=to,
+            stop=stop,
+            content=ctx.step_message.content,
+            log=ctx.session.entries,
+        )
+        # Against not rewinding at all (a skipped rewind's own step is dropped too):
+        if (freed := saving(removed, replacement)) < MIN_SAVING:
+            return _skipped(freed, removed)
 
         async def apply() -> None:
-            replacement = await rewound_step(
-                ctx.tools,
-                removed,
-                step,
-                call,
-                summary,
-                to=to,
-                stop=stop,
-                content=ctx.step_message.content,
-                log=ctx.session.entries,
-            )
             ctx.session.cut(removed[0].id, replacement, reason=f"rewind:{to}")
 
         ctx.after_step(apply)
@@ -125,6 +158,12 @@ class Rewind(Tool[RewindParams]):
             return ToolResult.error("trim_last: there is no tool step right before this one.")
         result_ids = [e.id for e in previous.results]
         step = ctx.step
+        stand_in = text_parts(f"[output removed from context] {summary}")
+        stand_ins = [
+            ToolMessage(tool_call_id="", name="", content=stand_in) for _ in previous.results
+        ]
+        if (freed := saving(previous.results, stand_ins)) < MIN_SAVING:
+            return _skipped(freed, previous.results)
 
         async def apply() -> None:
             session = ctx.session
@@ -141,7 +180,7 @@ class Rewind(Tool[RewindParams]):
                         message=ToolMessage(
                             tool_call_id=message.tool_call_id,
                             name=message.name,
-                            content=text_parts(f"[output removed from context] {summary}"),
+                            content=stand_in,
                             is_error=message.is_error,
                         ),
                         tags=(*old.tags, "trimmed"),
@@ -222,7 +261,7 @@ class RewindTurn(Tool[RewindTurnParams]):
         # keep it in the context as one, since the call says all a rewind needs.
         plain = {"to": args.to, "summary": args.summary}
         call = ToolCall(id=ctx.call.id, name="rewind", arguments=json.dumps(plain))
-        return Rewind().rewind(args.to, args.summary, ctx, call)
+        return await Rewind().rewind(args.to, args.summary, ctx, call)
 
 
 TURN_HOW = "rewind_turn(to=ID, keep_reply=..., summary=...)"
@@ -437,7 +476,7 @@ def _describe_call(call: ToolCall) -> str:
     if isinstance(args, dict):
         for value in args.values():  # pyright: ignore[reportUnknownVariableType]
             if isinstance(value, str) and value:
-                return f"{call.name}({_short(value, 50)})"
+                return f"{call.name}({_short(value, 150 if call.name == 'bash' else 50)})"
     return f"{call.name}()"
 
 

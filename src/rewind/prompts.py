@@ -39,7 +39,10 @@ results, replies, user messages. Your summary takes its place. Nothing else surv
 - The summary is all you keep. Make it terse; every word earns its keep. Results, answers, \
 facts you will need, what the user still wants. If you were asked to do or answer \
 something, restate the answer. Keep exact text only where it matters. Your tool calls are \
-listed for you, not their results, so don't repeat them.
+listed for you, shortened, not their results. Keep what you will need again, such as \
+commands and paths, e.g. "Added retry to fetch() in client.py. Tests: cd api && uv run \
+pytest tests/test_client.py -> 12 passed."
+- A rewind that frees less than its summary adds isn't made.
 - Finished detours and dead ends: call rewind() past them once you are through.
 - Long output, once you have what you need from it: rewind(to="trim_last", summary=...) \
 with your next call, keeping the facts you need, e.g. summary="47 passed; test_parse \
@@ -120,7 +123,8 @@ context keeps you fast and accurate.
 tool calls and results. Your summary takes its place and is all you keep. rewind_points() \
 lists the points with the context each frees.
 - The summary is terse: results, facts you will need, what is left to do. Your tool calls \
-are listed for you, not their results.
+are listed for you, shortened, not their results; keep commands and paths you will need \
+again.
 - Long output, once you have what you need from it: rewind(to="trim_last", summary=...) \
 with your next call, keeping the facts you need, e.g. summary="47 passed; test_parse \
 fails: KeyError id at parser.py:88".

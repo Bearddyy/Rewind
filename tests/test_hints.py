@@ -2,11 +2,13 @@
 
 import asyncio
 from pathlib import Path
+from typing import Any
 
-from helpers import call, make_engine, says, tool_text
+from helpers import call, make_engine, says, shape, tool_text
 
 from rewind.messages import AssistantMessage, ToolMessage
 from rewind.session import MessageEntry
+from rewind.tools import rewind as rewind_tool
 
 
 def results(engine_messages: list[object]) -> list[str]:
@@ -201,3 +203,39 @@ def test_rewinding_the_same_step_repeatedly_warns(tmp_path: Path) -> None:
     asyncio.run(engine.run("build"))
     notes = [t for t in results(list(engine.session.messages())) if t.startswith("You rewound")]
     assert notes and "rewound this same step 3 times" in notes[-1]
+
+
+def test_a_rewind_freeing_too_little_isnt_made_and_goes_once_the_model_moves_on(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setattr(rewind_tool, "MIN_SAVING", 100)
+    long_summary = "Ran echo; it printed hi, as expected, nothing else to note here. " * 3
+    engine, provider = make_engine(
+        tmp_path,
+        [
+            says(call("bash", command="echo hi")),
+            says(call("rewind", to="drop_last", summary=long_summary)),
+            says(call("rewind", to="drop_last", summary=long_summary)),
+            says(call("bash", command="echo again")),
+            says(text="done"),
+        ],
+    )
+    asyncio.run(engine.run("go"))
+    seen = [tool_text(m) for m in provider.requests[3].messages if isinstance(m, ToolMessage)]
+    assert seen[-1].startswith("Not rewound: that would free ~")  # shown while still rewinding
+    assert shape(engine.session.messages()) == ["U", "A:bash", "T:bash", "A:bash", "T:bash", "A"]
+    assert [getattr(e, "reason", None) for e in engine.session.entries].count("transient") == 1
+
+
+def test_a_trim_freeing_too_little_isnt_made(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setattr(rewind_tool, "MIN_SAVING", 100)
+    engine, _ = make_engine(
+        tmp_path,
+        [
+            says(call("bash", command="echo hi")),
+            says(call("rewind", to="trim_last", summary="it printed hi")),
+            says(text="done"),
+        ],
+    )
+    asyncio.run(engine.run("go"))
+    assert results(list(engine.session.messages())) == ["hi"]

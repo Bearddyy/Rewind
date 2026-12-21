@@ -62,6 +62,7 @@ from rewind.tools.base import (
 )
 
 INVALID_TAG = "invalid"
+TRANSIENT_TAG = "transient"
 TRIM_HINT = (
     "\n[rewind] Long output. Once you have what you need from it, keep just that: "
     'rewind(to="trim_last", summary="<what you need, e.g. 47 passed; test_parse fails: '
@@ -102,9 +103,10 @@ class Streaming:
 
 @dataclass(frozen=True)
 class Reflection:
-    """The end-of-turn rewind check: started, then applied, declined or cancelled."""
+    """The end-of-turn rewind check: started, then applied, declined, skipped (a rewind
+    not worth making), capped or cancelled."""
 
-    state: Literal["started", "applied", "declined", "capped", "cancelled"]
+    state: Literal["started", "applied", "declined", "skipped", "capped", "cancelled"]
 
 
 @dataclass(frozen=True)
@@ -474,6 +476,7 @@ class Engine:
                 initiator="user" if main and answering else "agent",
             )
             entry = self.session.append(completion.message, usage=completion.usage)
+            self._drop_transient(entry)
             if not completion.message.tool_calls:
                 if self.queued:
                     continue  # the user wrote while this reply came: answer that in this turn
@@ -773,7 +776,7 @@ class Engine:
             UserMessage.of(prompts.REFLECT.format(points=points)), tags=(REFLECTION_TAG,)
         )
         self._emit(Reflection("started"))
-        outcome: Literal["applied", "declined", "capped", "cancelled"] = "declined"
+        outcome: Literal["applied", "declined", "skipped", "capped", "cancelled"] = "declined"
         try:
             completion = await self._reflection_answer()
             answer = session.append(
@@ -799,10 +802,8 @@ class Engine:
                     completion.message, usage=completion.usage, tags=(REFLECTION_TAG,)
                 )
                 parsed = self._parse_check(answer, reply_id)
-            if isinstance(parsed, tuple) and await self._apply_reflection(
-                answer, reply_id, *parsed
-            ):
-                outcome = "applied"
+            if isinstance(parsed, tuple):
+                outcome = await self._apply_reflection(answer, reply_id, *parsed)
         except asyncio.CancelledError:
             outcome = "cancelled"
             raise
@@ -926,7 +927,9 @@ class Engine:
         reply_id: str,
         args: rewind_tool.RewindTurnParams,
         cut: int,
-    ) -> bool:
+    ) -> Literal["applied", "declined", "skipped"]:
+        """Make the check's rewind, unless it removes nothing or frees too little
+        (``rewind_tool.MIN_SAVING``): then it's as if the check was never asked."""
         message = answer.message
         assert isinstance(message, AssistantMessage)
         to, summary = args.to.strip(), args.summary.strip()
@@ -949,7 +952,7 @@ class Engine:
                 thinking = AssistantMessage(content="", reasoning=message.reasoning)
                 gone.append(MessageEntry(id=reply.id, message=thinking))
             if not gone:
-                return False  # nothing to remove
+                return "declined"  # nothing to remove
             replacement = await rewind_tool.rewound_step(
                 self.tools, gone, answer, call, summary, to=to, stop=False, log=log
             )
@@ -961,8 +964,10 @@ class Engine:
             replacement = await rewind_tool.rewound_step(
                 self.tools, removed, answer, call, summary, to=to, stop=True, log=log
             )
+        if rewind_tool.saving(removed, replacement) < rewind_tool.MIN_SAVING:
+            return "skipped"
         self.session.cut(removed[0].id, replacement, reason="rewind:reflect")
-        return True
+        return "applied"
 
     def _emit_delta(self, delta: Delta) -> None:
         for listener in self._listeners:
@@ -1077,7 +1082,8 @@ class Engine:
                 ),
                 is_error=result.is_error,
             )
-            self.session.append(tool_message, tags=(INVALID_TAG,) if item.error else ())
+            tags = (INVALID_TAG,) if item.error else (TRANSIENT_TAG,) if result.transient else ()
+            self.session.append(tool_message, tags=tags)
             logged.add(item.call.id)
             for listener in self._listeners:
                 listener(ToolFinished(item.call, tool_message))
@@ -1124,7 +1130,7 @@ class Engine:
             return result.content
         hints = self._hints
         if item.call.name in rewind_tool.REWIND_TOOLS:
-            if item.call.name != "rewind_points" and not result.is_error:
+            if item.call.name != "rewind_points" and not (result.is_error or result.transient):
                 self._hints = _HintState()  # it rewound: hints are working, start afresh
             return result.content
         signature = _call_signature(item.call)
@@ -1214,6 +1220,23 @@ class Engine:
         return estimate_tokens(SystemMessage(content=self.system_prompt)) + sum(
             estimate_tokens(e.message) for e in view
         )
+
+    def _drop_transient(self, entry: MessageEntry) -> None:
+        """Remove the step before ``entry`` if its results were all transient (a rewind
+        not worth making) and ``entry`` moves on: as if the step never happened. Kept
+        while the model is still rewinding, so it sees why the last one wasn't made."""
+        message = entry.message
+        assert isinstance(message, AssistantMessage)
+        if any(call.name in rewind_tool.REWIND_TOOLS for call in message.tool_calls):
+            return
+        view = self.session.view
+        index = position = self.session.index(entry.id)
+        while (step := previous_step(view, position)) is not None and (
+            step.results and all(TRANSIENT_TAG in r.tags for r in step.results)
+        ):
+            position -= len(step.entries)
+        if position < index:
+            self.session.cut(view[position].id, list(view[index:]), reason="transient")
 
     def _drop_failed_attempts(self, entry: MessageEntry) -> None:
         """Remove failed attempts that ``entry``'s step corrects.

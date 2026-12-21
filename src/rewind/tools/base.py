@@ -48,6 +48,8 @@ class ToolParams(BaseModel):
 class ToolResult:
     content: tuple[ContentPart, ...]
     is_error: bool = False
+    transient: bool = False
+    """Drop the step from context once the model moves on (e.g. a rewind not worth making)."""
 
     @classmethod
     def text(cls, text: str, *, is_error: bool = False) -> ToolResult:

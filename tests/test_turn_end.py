@@ -11,6 +11,7 @@ from helpers import FakeProvider, Reply, call, make_engine, says, shape, tool_te
 from rewind.engine import Engine
 from rewind.messages import AssistantMessage, UserMessage, joined_text
 from rewind.provider import Completion, CompletionRequest, DeltaListener
+from rewind.tools import rewind as rewind_tool
 from rewind.tools.rewind import SUMMARY_TAG
 
 
@@ -484,3 +485,24 @@ def test_cancelling_settle_does_not_swallow_the_cancel(tmp_path: Path) -> None:
         return False
 
     assert run(go())
+
+
+# -- rewinds not worth making -------------------------------------------------------
+
+
+def test_a_check_rewind_freeing_too_little_is_as_if_never_asked(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setattr(rewind_tool, "MIN_SAVING", 100)
+    engine, provider = reflecting(
+        tmp_path,
+        [
+            says(call("bash", command="true")),
+            says(text="Done."),
+            says(call("rewind_turn", to="drop_work", summary="Ran true.", keep_reply=True)),
+        ],
+    )
+    before = turn_then_settle(engine)
+    assert len(provider.requests) == 3  # the question was asked
+    assert [e.id for e in engine.session.view] == before
+    assert any(getattr(e, "reason", "") == "reflect-skipped" for e in engine.session.entries)
