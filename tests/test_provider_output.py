@@ -29,6 +29,22 @@ def test_tool_images_move_to_following_user_message() -> None:
     assert wire[3]["content"][1]["image_url"]["url"] == "data:image/png;base64,AAAA"
 
 
+def test_unsendable_images_become_a_note() -> None:
+    # an SVG is text: sent as an image, the server rejects every request after it
+    svg = ImagePart(media_type="image/svg+xml", data="PHN2Zz4=")
+    wire = to_wire(
+        [
+            UserMessage.of("look", [svg]),
+            AssistantMessage(tool_calls=(ToolCall(id="1", name="read", arguments="{}"),)),
+            ToolMessage(tool_call_id="1", name="read", content=(TextPart(text="Image"), svg)),
+        ]
+    )
+    note = {"type": "text", "text": "[image/svg+xml image not sent: unsupported format]"}
+    assert wire[0]["content"][1] == note
+    assert wire[3]["content"][1] == note
+    assert "data:" not in str(wire)
+
+
 def test_parse_completion_with_llama_cpp_timings() -> None:
     completion = parse_completion(
         {

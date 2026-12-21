@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from rewind.config import ModelProfile
 from rewind.messages import (
+    SENDABLE_IMAGE_TYPES,
     AssistantMessage,
     ImagePart,
     Message,
@@ -406,6 +407,9 @@ def to_wire(messages: Sequence[Message], *, send_reasoning: bool = True) -> list
 
 
 def _image_part(part: ImagePart) -> JsonObject:
+    if part.media_type not in SENDABLE_IMAGE_TYPES:
+        # one the server would reject, failing every request from then on
+        return {"type": "text", "text": f"[{part.media_type} image not sent: unsupported format]"}
     return {"type": "image_url", "image_url": {"url": part.data_url}}
 
 

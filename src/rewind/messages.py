@@ -49,11 +49,14 @@ class ImagePart(Frozen):
         return f"data:{self.media_type};base64,{self.data}"
 
 
+SENDABLE_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+"""Image formats vision models take; others (an SVG is XML text) are not sent as images."""
+
+
 def image_media_type(path: Path) -> str | None:
+    """The file's image type, if it is one a model can be shown."""
     media_type = mimetypes.guess_type(path.name)[0]
-    if media_type is None or not media_type.startswith("image/"):
-        return None
-    return media_type
+    return media_type if media_type in SENDABLE_IMAGE_TYPES else None
 
 
 ContentPart = Annotated[TextPart | ImagePart, Field(discriminator="type")]

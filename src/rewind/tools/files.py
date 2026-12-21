@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import mimetypes
 from pathlib import Path
 
 from pydantic import Field
@@ -56,6 +57,12 @@ class Read(Tool[ReadParams]):
             return ToolResult((TextPart(text=f"Image {args.path}"), ImagePart.from_path(path)))
         data = path.read_bytes()
         if b"\0" in data[:8192]:
+            kind = mimetypes.guess_type(path.name)[0]
+            if kind is not None and kind.startswith("image/"):
+                return ToolResult.error(
+                    f"{args.path}: {kind} image ({len(data)} bytes); "
+                    "only PNG, JPEG, GIF and WebP images can be viewed"
+                )
             return ToolResult.error(f"{args.path}: binary file ({len(data)} bytes)")
         text = data.decode("utf-8", errors="replace")
         return ToolResult.text(format_read(text, args.start_line, args.max_lines))

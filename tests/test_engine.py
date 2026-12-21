@@ -6,7 +6,7 @@ from typing import Any
 
 from helpers import call, make_engine, says, shape, tool_text
 
-from rewind.messages import AssistantMessage, ToolMessage, UserMessage, joined_text
+from rewind.messages import AssistantMessage, TextPart, ToolMessage, UserMessage, joined_text
 
 
 def run[T](coro: Coroutine[Any, Any, T]) -> T:
@@ -270,3 +270,19 @@ def test_partial_read_episode_does_not_add_a_whole_file_read(tmp_path: Path) -> 
     )
     run(engine.run("set x to 2"))
     assert shape(engine.session.messages()) == ["U", "A:edit", "T:edit", "A"]
+
+
+def test_read_gives_svg_source_and_refuses_unviewable_images(tmp_path: Path) -> None:
+    (tmp_path / "icon.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>\n')
+    (tmp_path / "icon.ico").write_bytes(b"\0\0\1\0" + bytes(60))
+    engine, _ = make_engine(
+        tmp_path,
+        [says(call("read", path="icon.svg"), call("read", path="icon.ico")), says(text="done")],
+    )
+    run(engine.run("look at the icons"))
+    svg, ico = [e.message for e in engine.session.view if isinstance(e.message, ToolMessage)]
+    assert all(isinstance(p, TextPart) for p in svg.content)
+    assert "<svg" in tool_text(svg)
+    assert (
+        ico.is_error and "image/" in tool_text(ico) and "PNG, JPEG, GIF and WebP" in tool_text(ico)
+    )
