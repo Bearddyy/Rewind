@@ -70,7 +70,9 @@ PLAIN = "\n".join([_HEADER, _TOOLS, _FOOTER])
 
 REFLECT = """\
 [Rewind.] Turn over, reply sent. Rewind it before the next message? \
-Everything after the point goes. keep_reply is required: true keeps your reply's text as \
+Everything after the point goes. \
+The more you drop, the greater the saving; only drop what you can summarise. \
+keep_reply is required: true keeps your reply's text as \
 sent, after the summary (its thinking goes); false and the summary replaces it. If you were \
 asked to do or answer something, restate the answer in the summary.
 To rewind: call rewind_turn(to, keep_reply, summary) with a point below (or drop_work). \
