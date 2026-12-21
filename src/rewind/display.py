@@ -13,6 +13,8 @@ REASONS = {
     "edit-episode": "edits collapsed",
     "transient": "not needed",
     "trim": "output trimmed",
+    "user:delete": "deleted by you",
+    "user:edit": "edited by you",
 }
 
 

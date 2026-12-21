@@ -70,6 +70,12 @@ class MessageIn(BaseModel):
     images: list[ImageIn] = []
 
 
+class EditIn(BaseModel):
+    text: str
+    resend: bool = False
+    """User messages: drop everything after it and run it again."""
+
+
 class CreateIn(BaseModel):
     cwd: str | None = None
     title: str = ""
@@ -530,6 +536,49 @@ def create_app(config: ServerConfig) -> Starlette:
         await manager.send(chat, message)
         return _json({"ok": True}, 202)
 
+    async def delete_entry(request: Request) -> Response:
+        chat = await _chat(request)
+        if isinstance(chat, Response):
+            return chat
+        if chat.running:
+            return _error("wait for the turn to end (or stop it) first", 409)
+        try:
+            await chat.engine.delete_message(request.path_params["entry_id"])
+        except KeyError:
+            return _error("that message is no longer in the context", 404)
+        except ValueError as exc:
+            return _error(str(exc), 400)
+        return _json({"ok": True})
+
+    async def edit_entry(request: Request) -> Response:
+        chat = await _chat(request)
+        if isinstance(chat, Response):
+            return chat
+        if chat.running:
+            return _error("wait for the turn to end (or stop it) first", 409)
+        try:
+            body = EditIn.model_validate(await _body(request))
+        except ValidationError as exc:
+            return _error(str(exc), 400)
+        entry_id = request.path_params["entry_id"]
+        if entry_id in chat.session:
+            old = chat.session.get(entry_id).message
+            has_images = isinstance(old, UserMessage) and any(
+                isinstance(p, ImagePart) for p in old.content
+            )
+            if not body.text.strip() and not has_images:
+                return _error("empty message: delete it instead", 400)
+        try:
+            edited = await chat.engine.edit_message(entry_id, body.text, resend=body.resend)
+        except KeyError:
+            return _error("that message is no longer in the context", 404)
+        except ValueError as exc:
+            return _error(str(exc), 400)
+        if body.resend:
+            assert isinstance(edited, UserMessage)
+            await manager.send(chat, edited)
+        return _json({"ok": True})
+
     async def cancel_queued(request: Request) -> Response:
         chat = await _chat(request)
         if isinstance(chat, Response):
@@ -611,6 +660,8 @@ def create_app(config: ServerConfig) -> Starlette:
         Route("/api/sessions/{session_id}/archive", archive_session, methods=["POST"]),
         Route("/api/sessions/{session_id}/messages", post_message, methods=["POST"]),
         Route("/api/sessions/{session_id}/queue/{queue_id}", cancel_queued, methods=["DELETE"]),
+        Route("/api/sessions/{session_id}/entries/{entry_id}", delete_entry, methods=["DELETE"]),
+        Route("/api/sessions/{session_id}/entries/{entry_id}", edit_entry, methods=["PATCH"]),
         Route("/api/sessions/{session_id}/interrupt", interrupt, methods=["POST"]),
         Route("/api/sessions/{session_id}/events", events, methods=["GET"]),
         Route("/api/sessions/{session_id}/agents/{agent_id}/stop", stop_agent, methods=["POST"]),

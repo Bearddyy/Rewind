@@ -509,3 +509,26 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* the user's own edits: ✎ × in a message's corner (hover, or long press on a phone) */
+.msg.editable { position: relative; }
+.msg-actions { position: absolute; top: -6px; right: 0; display: none; gap: 4px; z-index: 2; }
+@media (hover: hover) { .msg.editable:hover > .msg-actions { display: flex; } }
+.msg.actions-open > .msg-actions { display: flex; }
+body.busy .msg-actions { display: none !important; }
+.msg-act {
+  background: var(--bg); color: var(--muted); border: 1px solid var(--muted);
+  font: 13px/20px var(--mono); padding: 0 7px; cursor: pointer;
+}
+.msg-act:hover { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+.msg-act.danger:hover { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+@media (pointer: coarse) { .msg-act { font-size: 16px; line-height: 28px; padding: 0 12px; } }
+.msg.editing::before { content: none; }
+.edit-box {
+  width: 100%; box-sizing: border-box; display: block; resize: vertical;
+  background: var(--bg-deep); color: var(--fg); border: 1px solid var(--fg);
+  font: inherit; padding: 6px 8px; white-space: pre-wrap;
+}
+.edit-buttons { display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.fold.you > summary .mark { color: var(--cyan); }
+

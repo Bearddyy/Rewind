@@ -38,6 +38,7 @@ from rewind.messages import (
     estimate_tokens,
     joined_text,
     new_id,
+    text_parts,
 )
 from rewind.provider import (
     Completion,
@@ -48,7 +49,7 @@ from rewind.provider import (
     Provider,
     ToolSchema,
 )
-from rewind.session import MessageEntry, Session, previous_step
+from rewind.session import MessageEntry, Session, previous_step, step_end
 from rewind.shell import ShellResult, run_shell
 from rewind.tools import rewind as rewind_tool
 from rewind.tools.base import (
@@ -63,6 +64,11 @@ from rewind.tools.base import (
 
 INVALID_TAG = "invalid"
 TRANSIENT_TAG = "transient"
+USER_DELETE = "user:delete"
+"""Cut reason: the user removed a message."""
+USER_EDIT = "user:edit"
+"""Cut reason: the user changed a message (or resent it, dropping what followed)."""
+
 TRIM_HINT = (
     "That output was ~{size} tokens. Perhaps trim it once you have what you need: "
     'rewind(to="trim_last", summary="<what you need, e.g. 47 passed; test_parse fails: '
@@ -582,6 +588,50 @@ class Engine:
             self.queued = []
             self._emit(Queued(()))
         return messages
+
+    # -- the user's own edits to the context ------------------------------------------
+
+    async def delete_message(self, entry_id: str) -> None:
+        """Remove a message from the context: a user message, or a reply with its tool
+        results. Like a rewind it is a cut (``user:delete``): the log keeps the original.
+        Only between turns."""
+        await self.cancel_reflection()
+        view = self.session.view
+        index = self._editable(entry_id)
+        rest = view[step_end(view, index) :]
+        self.session.cut(entry_id, list(rest), reason=USER_DELETE)
+
+    async def edit_message(self, entry_id: str, text: str, *, resend: bool = False) -> Message:
+        """Change a message's text in the context (a cut, ``user:edit``) and return the
+        edited message. A user message keeps its images; a reply keeps its thinking and
+        tool calls. ``resend`` (user messages only) drops it and everything after it
+        instead: the caller runs the returned message as the next turn. Only between turns."""
+        await self.cancel_reflection()
+        view = self.session.view
+        index = self._editable(entry_id)
+        entry = view[index]
+        message = entry.message
+        edited: Message
+        if isinstance(message, UserMessage):
+            images = [p for p in message.content if not isinstance(p, TextPart)]
+            edited = message.model_copy(update={"content": (*text_parts(text), *images)})
+        elif resend:
+            raise ValueError("only a user message can be resent")
+        else:
+            edited = message.model_copy(update={"content": text})
+        if resend:
+            self.session.cut(entry_id, [], reason=USER_EDIT)
+        else:
+            replacement = MessageEntry(id=new_id(), message=edited, tags=entry.tags)
+            self.session.cut(entry_id, [replacement, *view[index + 1 :]], reason=USER_EDIT)
+        return edited
+
+    def _editable(self, entry_id: str) -> int:
+        """View index of a message the user may delete or edit (not a tool result)."""
+        index = self.session.index(entry_id)
+        if isinstance(self.session.view[index].message, ToolMessage):
+            raise ValueError("a tool result goes with its call: delete the reply that made it")
+        return index
 
     async def run_queued(self) -> AssistantMessage | None:
         """Start a turn with messages queued after the last one ended."""

@@ -27,6 +27,7 @@ const state = {
   source: null,
   pending: [], // images waiting to be sent: {media_type, data, url}
   defaultCwd: "",
+  editing: null, // {id, text}: a message being edited (kept across redraws)
 };
 
 // ------------------------------------------------------------------ helpers
@@ -414,6 +415,7 @@ function spinner() {
 
 function renderStatus() {
   const status = $("#status");
+  document.body.classList.toggle("busy", state.running); // no edits mid-turn
   if (!(state.reflecting || state.reviewing) || state.running) delete status.dataset.kind;
   if (state.running) {
     const tool = state.activeTool ? `${state.activeTool.name} ${shortArgs(parseArgs(state.activeTool.arguments))}` : "thinking";
@@ -574,8 +576,7 @@ function handleAgent(event) {
       return;
     case "agent_cut": {
       if (!agent) return;
-      const index = agent.items.findIndex((i) => i.type !== "fold" && i.id === event.cut_from);
-      if (index >= 0) agent.items = agent.items.slice(0, index).concat(event.fold ? [event.fold] : [], event.replacement);
+      agent.items = applyCut(agent.items, event);
       agent.saved = event.saved;
       schedulePane(event.id);
       return;
@@ -645,7 +646,8 @@ function renderEntry(entry, results, top) {
     if (prompt) {
       return el("div", { class: "msg engine" }, el("div", { class: "who", text: "// Rewind. engine" }), textOf(m.content));
     }
-    return el("div", { class: "msg user" }, textOf(m.content), ...images(m.content));
+    const node = el("div", { class: "msg user" }, textOf(m.content), ...images(m.content));
+    return top ? withActions(node, entry) : node;
   }
   if (m.role !== "assistant") return null;
   const summary = entry.tags.includes("rewind-summary");
@@ -661,7 +663,90 @@ function renderEntry(entry, results, top) {
   }
   const synthetic = entry.tags.includes("synthetic");
   for (const call of m.tool_calls) node.append(renderCall(call, results.get(call.id), synthetic));
+  return top ? withActions(node, entry) : node;
+}
+
+// The user's own edits to the context: a small ✎ and × in a message's corner (on hover;
+// long press on a phone). Each is a cut, so the original stays in the log, folded.
+function withActions(node, entry) {
+  if (state.editing && state.editing.id === entry.id) return editForm(node, entry);
+  const m = entry.message;
+  const act = (text, title, onclick, extra = "") =>
+    el("button", { class: `msg-act${extra}`, text, title, onclick: (event) => { event.stopPropagation(); onclick(); } });
+  const canEdit = m.role === "user" || m.content.trim();
+  node.classList.add("editable");
+  node.append(
+    el(
+      "div",
+      { class: "msg-actions" },
+      canEdit ? act("✎", "Edit", () => startEdit(entry)) : null,
+      act("×", m.tool_calls?.length ? "Delete (with its tool calls)" : "Delete", () => deleteEntry(entry), " danger")
+    )
+  );
+  if (coarse) {
+    let timer = 0;
+    node.addEventListener("touchstart", () => {
+      timer = setTimeout(() => {
+        for (const other of document.querySelectorAll(".msg.actions-open")) other.classList.remove("actions-open");
+        node.classList.add("actions-open");
+        navigator.vibrate?.(15);
+      }, 500);
+    }, { passive: true });
+    for (const name of ["touchend", "touchmove", "touchcancel"]) node.addEventListener(name, () => clearTimeout(timer), { passive: true });
+  }
   return node;
+}
+
+function startEdit(entry) {
+  const m = entry.message;
+  state.editing = { id: entry.id, text: m.role === "user" ? textOf(m.content) : m.content };
+  renderTranscript();
+  const box = $("#transcript .edit-box");
+  if (box) {
+    box.focus();
+    box.setSelectionRange(box.value.length, box.value.length);
+  }
+}
+
+function editForm(node, entry) {
+  const user = entry.message.role === "user";
+  const box = el("textarea", { class: "edit-box", rows: "1", oninput: () => { state.editing.text = box.value; size(); } });
+  const size = () => { box.style.height = "auto"; box.style.height = `${box.scrollHeight + 2}px`; };
+  box.value = state.editing.text;
+  requestAnimationFrame(size);
+  const save = (resend) => async () => {
+    try {
+      await api("PATCH", `/api/sessions/${state.current}/entries/${entry.id}`, { text: box.value, resend });
+      state.editing = null;
+      renderTranscript();
+    } catch (error) {
+      alert(error.message);
+    }
+  };
+  const cancel = () => { state.editing = null; renderTranscript(); };
+  box.addEventListener("keydown", (event) => { if (event.key === "Escape") cancel(); });
+  node.classList.add("editing");
+  node.replaceChildren(
+    box,
+    el(
+      "div",
+      { class: "edit-buttons" },
+      el("button", { class: "btn", text: "SAVE", title: "Change it in the context; what follows stays", onclick: save(false) }),
+      user ? el("button", { class: "btn", text: "SAVE & RESEND", title: "Drop everything after it and run it again", onclick: save(true) }) : null,
+      el("button", { class: "btn", text: "CANCEL", onclick: cancel })
+    )
+  );
+  return node;
+}
+
+async function deleteEntry(entry) {
+  const steps = entry.message.tool_calls?.length ? " and its tool calls" : "";
+  if (!confirm(`Delete this message${steps} from the context? It stays in the log, folded.`)) return;
+  try {
+    await api("DELETE", `/api/sessions/${state.current}/entries/${entry.id}`);
+  } catch (error) {
+    alert(error.message);
+  }
 }
 
 const REASONS = {
@@ -670,7 +755,18 @@ const REASONS = {
   "edit-episode": ["auto", "edits collapsed"],
   transient: ["auto", "not needed"],
   trim: ["agent", "output trimmed"],
+  "user:delete": ["you", "deleted by you"],
+  "user:edit": ["you", "edited by you"],
 };
+
+// A cut as the server's timeline applies it: folds right before the cut point went
+// into the new fold too (history.Timeline._cut), so they go from here as well.
+function applyCut(items, event) {
+  let start = items.findIndex((i) => i.type !== "fold" && i.id === event.cut_from);
+  if (start < 0) return items;
+  if (event.fold) while (start > 0 && items[start - 1].type === "fold") start--;
+  return items.slice(0, start).concat(event.fold ? [event.fold] : [], event.replacement);
+}
 
 function renderFold(fold, results) {
   const [kind, why] = REASONS[fold.reason] || (fold.reason.startsWith("rewind:") ? ["agent", `rewind ${fold.reason.slice(7)}`] : ["auto", fold.reason]);
@@ -823,6 +919,7 @@ async function loadSessions() {
 function openSession(id) {
   if (state.source) state.source.close();
   state.current = id;
+  state.editing = null;
   state.items = [];
   state.saved = 0;
   state.freshFold = null;
@@ -887,10 +984,7 @@ function handle(event) {
       renderStatus();
       break;
     case "cut": {
-      const index = state.items.findIndex((i) => i.type !== "fold" && i.id === event.cut_from);
-      if (index >= 0) {
-        state.items = state.items.slice(0, index).concat(event.fold ? [event.fold] : [], event.replacement);
-      }
+      state.items = applyCut(state.items, event);
       state.saved = event.saved;
       if (event.fold) {
         state.freshFold = event.fold.id; // an undone question folds nothing and changes nothing
@@ -1151,6 +1245,12 @@ $("#set-thinking").addEventListener("change", (event) => setSetting("thinking", 
 document.addEventListener("click", () => {
   for (const pop of document.querySelectorAll(".popover")) pop.hidden = true;
   for (const b of document.querySelectorAll("[aria-expanded]")) b.setAttribute("aria-expanded", "false");
+});
+document.addEventListener("click", (event) => {
+  // a long-pressed message's ✎ × go away on a tap anywhere else
+  for (const node of document.querySelectorAll(".msg.actions-open")) {
+    if (!node.contains(event.target)) node.classList.remove("actions-open");
+  }
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") document.dispatchEvent(new Event("click"));
