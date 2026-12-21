@@ -252,6 +252,17 @@ function settings() {
   };
 }
 
+// The engine's own prompts in the transcript (rewind hints, the end-of-turn question):
+// a display preference for this browser, not a chat setting.
+const ENGINE = [
+  [false, "hide", "hide the engine's rewind prompts (hints, the end-of-turn question)"],
+  [true, "show", "show the engine's rewind prompts in the chat"],
+];
+
+function showEngine() {
+  return localStorage.getItem("rewind.engine") === "true";
+}
+
 // The end-of-turn check: one background request after each turn.
 const CHECK = [
   [true, "on", "after each turn, ask whether to rewind it (one background request)"],
@@ -295,6 +306,24 @@ function renderSettings() {
   thinking.value = now.thinking;
   for (const seg of document.querySelectorAll("#settings .seg")) {
     const key = seg.dataset.key;
+    if (key === "engine") {
+      seg.replaceChildren(
+        ...ENGINE.map(([value, label, help]) =>
+          el("button", {
+            type: "button",
+            class: value === showEngine() ? "on" : "",
+            title: help,
+            text: label,
+            onclick: () => {
+              localStorage.setItem("rewind.engine", String(value));
+              renderSettings();
+              renderTranscript();
+            },
+          }),
+        ),
+      );
+      continue;
+    }
     if (key === "check") {
       seg.replaceChildren(
         ...CHECK.map(([value, label, help]) =>
@@ -321,9 +350,10 @@ function renderSettings() {
       ),
     );
   }
-  $("#settings-note").textContent = state.current
-    ? "This chat. New chats start with these too. Changing them restarts the prompt cache once."
-    : "For the next new chat.";
+  $("#settings-note").textContent =
+    (state.current
+      ? "This chat. New chats start with these too. Changing them restarts the prompt cache once."
+      : "For the next new chat.") + " Engine prompts: this browser, display only.";
 }
 
 async function setSetting(key, value) {
@@ -604,13 +634,15 @@ function renderEntry(entry, results, top) {
   const m = entry.message;
   const reflection = entry.tags.includes("reflection");
   if (reflection && top) return null; // the question being asked right now; the spinner covers it
+  const prompt = m.role === "user" && (reflection || entry.tags.includes("rewind-hint"));
+  if (prompt && !showEngine()) return null; // the engine's rewind prompts: hidden by default
   if (m.role === "user" && entry.tags.includes("agent-note")) {
     const text = textOf(m.content);
     const who = text.startsWith("[From the agent that started you]") ? "// from its parent" : "// Rewind. engine · sub-agents";
     return el("div", { class: "msg engine" }, el("div", { class: "who", text: who }), text);
   }
   if (m.role === "user") {
-    if (reflection || entry.tags.includes("rewind-hint")) {
+    if (prompt) {
       return el("div", { class: "msg engine" }, el("div", { class: "who", text: "// Rewind. engine" }), textOf(m.content));
     }
     return el("div", { class: "msg user" }, textOf(m.content), ...images(m.content));

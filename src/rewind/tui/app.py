@@ -74,6 +74,7 @@ KEYS_HELP = [
     Note.of("      Ctrl+N next sub-agent · Ctrl+O open or close the last rewind"),
     Note.of("      Esc / Ctrl+C interrupt the turn (Ctrl+C copies a selection when idle)"),
     Note.of("      Ctrl+Q quits · the status bar's settings are clickable"),
+    Note.of("/engine [show|hide]: the engine's rewind prompts in the chat (hidden by default)"),
 ]
 
 
@@ -143,7 +144,12 @@ class RewindApp(App[None]):
         info = self.commands.info
         self.top.show(info.title, self.cwd, self.timeline.saved)
         self.status.show_settings(
-            self.commands.model, info.thinking, info.check, info.memory, info.skills
+            self.commands.model,
+            info.thinking,
+            info.check,
+            info.memory,
+            info.skills,
+            Transcript.show_engine,
         )
         self.tick()
 
@@ -317,6 +323,14 @@ class RewindApp(App[None]):
             self.composer.clear()
             self.main.add_notes([*(await self.commands.run("/help") or []), *KEYS_HELP])
             return
+        if command == "/engine":
+            self.composer.clear()
+            choice = rest.strip()
+            if choice not in ("", "show", "hide"):
+                self.main.add_notes([Note.of("usage: /engine [show|hide]")])
+                return
+            self.set_engine(None if not choice else choice == "show")
+            return
         if command == "/model" and not rest.strip():
             self.composer.clear()
             self.run_worker(self.pick_model())
@@ -334,6 +348,14 @@ class RewindApp(App[None]):
             return
         self.start_turn(lambda: self.engine.run(self.commands.titled(user)))
         self.refresh_chrome()
+
+    def set_engine(self, show: bool | None) -> None:
+        """Show or hide the engine's rewind prompts (None: toggle), in every transcript."""
+        Transcript.show_engine = not Transcript.show_engine if show is None else show
+        for transcript in [self.main, *(pane.body for pane in self.area.panes())]:
+            transcript.rebuild()
+        self.refresh_chrome()
+        self.notify(f"Engine prompts {'shown' if Transcript.show_engine else 'hidden'}.")
 
     async def run_command(self, line: str) -> None:
         notes = await self.commands.run(line)
@@ -373,6 +395,9 @@ class RewindApp(App[None]):
         match message.key:
             case "model":
                 await self.pick_model()
+                return
+            case "engine":
+                self.set_engine(None)
                 return
             case "think":
                 levels = list(THINKING_LEVELS)

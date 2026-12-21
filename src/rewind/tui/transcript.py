@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Sequence
+from typing import ClassVar
 
 from rich.console import Group, RenderableType
 from rich.text import Text
@@ -316,6 +317,9 @@ class Splash(Static):
 class Transcript(VerticalScroll):
     """Widgets for a timeline's items, kept in step with it."""
 
+    show_engine: ClassVar[bool] = False
+    """Show the engine's rewind prompts (hints, the end-of-turn question): /engine."""
+
     def __init__(self, *, splash: str | None = None, id: str | None = None, classes: str = ""):
         super().__init__(id=id, classes=f"transcript {classes}".strip())
         self.items: list[Item] = []
@@ -362,7 +366,10 @@ class Transcript(VerticalScroll):
         if reflection and top:
             return None  # the engine's end-of-turn question, being asked right now
         if isinstance(message, UserMessage):
-            if NOTE_TAG in item.tags or reflection or HINT_TAG in item.tags:
+            prompt = reflection or HINT_TAG in item.tags
+            if prompt and not self.show_engine:
+                return None  # the engine's rewind prompts: hidden unless /engine show
+            if NOTE_TAG in item.tags or prompt:
                 text = joined_text(message.content)
                 who = (
                     "// from its parent"
@@ -424,6 +431,11 @@ class Transcript(VerticalScroll):
                 if view is not None:
                     view.set_result(item.message)
         self._splash()
+
+    def rebuild(self) -> None:
+        """Build every item again (after a display setting changes)."""
+        items, self.items = self.items, []
+        self.sync(items)
 
     def add_notes(self, notes: Sequence[Note]) -> None:
         if notes:

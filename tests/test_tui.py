@@ -21,11 +21,19 @@ from rewind.messages import AssistantMessage, ImagePart, UserMessage, joined_tex
 from rewind.provider import Provider
 from rewind.store import SessionStore
 from rewind.tools import ToolSet
+from rewind.tools import rewind as rewind_tool
 from rewind.tui.app import RewindApp
 from rewind.tui.chrome import CancelQueued, Chip, QueuedRow
 from rewind.tui.images import ascii_art, pasted_images
 from rewind.tui.panes import AgentPane, StopButton, Tab
-from rewind.tui.transcript import AssistantView, FoldView, LiveView, NoteView, UserView
+from rewind.tui.transcript import (
+    AssistantView,
+    FoldView,
+    LiveView,
+    NoteView,
+    Transcript,
+    UserView,
+)
 
 TOOLS = ("bash", "read", "rewind", "agent", "agents")
 
@@ -312,6 +320,35 @@ def test_commands_and_clickable_settings(tmp_path: Path) -> None:
         await settle(pilot, lambda: app.commands.info.memory == "learn")
         await send(pilot, app, "/help")
         await settle(pilot, lambda: bool(app.main.query(NoteView)))
+
+    drive(app, engine, script)
+
+
+def test_engine_prompts_are_hidden_unless_shown(tmp_path: Path) -> None:
+    app, engine, _ = fake(
+        tmp_path,
+        [
+            says(call("bash", command=f"yes {'x' * 99} | head -n 60")),  # a trim hint
+            says(call("rewind", to="drop_work", summary="printed x")),  # taken: it stays
+            says(text="done"),
+        ],
+    )
+
+    def prompts() -> int:
+        return len(app.main.query(".engine"))
+
+    async def script(pilot: Pilot[None]) -> None:
+        try:
+            await send(pilot, app, "print things")
+            await settle(pilot, lambda: not app.running)
+            assert any(rewind_tool.is_hint(e) for e in engine.session.view)
+            assert prompts() == 0
+            await send(pilot, app, "/engine show")
+            await settle(pilot, lambda: prompts() == 1)
+            await pilot.click("#set-engine")
+            await settle(pilot, lambda: prompts() == 0)
+        finally:
+            Transcript.show_engine = False
 
     drive(app, engine, script)
 

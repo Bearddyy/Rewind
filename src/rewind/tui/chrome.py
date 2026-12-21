@@ -90,6 +90,7 @@ class StatusBar(Horizontal):
         ("check", "click to turn the end-of-turn rewind check on or off (/check)"),
         ("memory", "click to cycle memory: learn, use, off (/memory)"),
         ("skills", "click to cycle skills: learn, use, off (/skills)"),
+        ("engine", "click to show or hide the engine's rewind prompts (/engine)"),
     )
 
     def __init__(self) -> None:
@@ -103,13 +104,19 @@ class StatusBar(Horizontal):
         yield self.activity
         yield self.stats
 
-    def show_settings(self, model: str, think: str, check: bool, memory: str, skills: str) -> None:
+    def show_settings(
+        self, model: str, think: str, check: bool, memory: str, skills: str, engine: bool
+    ) -> None:
         values = {
             "model": (model, theme.FG),
             "think": (f"think {think}", theme.FG),
             "check": (f"check {'on' if check else 'off'}", theme.FG if check else theme.MUTED),
             "memory": (f"mem {memory}", theme.FG if memory != "off" else theme.MUTED),
             "skills": (f"skl {skills}", theme.FG if skills != "off" else theme.MUTED),
+            "engine": (
+                f"engine {'shown' if engine else 'hidden'}",
+                theme.FG if engine else theme.MUTED,
+            ),
         }
         for key, (text, colour) in values.items():
             self.settings[key].update(Text(text, style=colour))
