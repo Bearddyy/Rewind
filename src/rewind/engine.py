@@ -15,10 +15,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from rewind import copilot, episodes, prompts
 from rewind.agents import ENDED, NOTE_TAG, AgentPool, SubAgent, notes
@@ -66,7 +67,11 @@ TRIM_HINT = (
     'rewind(to="trim_last", summary="<what you need, e.g. 47 passed; test_parse fails: '
     'KeyError id at parser.py:88>") with your next call.'
 )
-ERROR_HINT = "\n[rewind] If fixing this turns into a detour, call rewind() past it once it works."
+DETOUR_HINT = (
+    "\n[rewind] That worked; it failed earlier. Getting here took ~{size} tokens since {point}. "
+    'If that was a detour, keep just the outcome: rewind(to="{point}", summary="<what works '
+    'now and how, e.g. the exact command>") with your next call.'
+)
 WORK_HINT = (
     "\n[rewind] ~{size} tokens of work since the user's message or your last rewind. If some "
     "of it is done and fits in a line, call rewind() past it."
@@ -145,16 +150,23 @@ class EngineConfig:
     max_steps: int = 200
     depth: int = 0
     max_depth: int = 2
-    trim_hint_chars: int = 1500
-    trim_hint_lines: int = 40
+    trim_hint_chars: int = 4000
+    trim_hint_lines: int = 150
     collapse_failed_calls: bool = True
     collapse_edit_episodes: bool = True
     trim_hints: bool = True
-    """Hint after large output (``trim_hint_chars`` / ``trim_hint_lines``)."""
-    error_hints: bool = True
-    """Hint after a failed tool call, once per user message."""
-    work_hint_tokens: int = 3000
+    """Hint after large output (``trim_hint_chars`` / ``trim_hint_lines``) of these tools:"""
+    trim_hint_tools: frozenset[str] = frozenset({"bash", "python"})
+    """Command output; file reads are left alone (the model is usually about to use them)."""
+    detour_hints: bool = True
+    """Hint when something that failed works again: the detour since the failure can go."""
+    detour_hint_tokens: int = 1000
+    """The smallest detour worth a hint."""
+    work_hint_tokens: int = 8000
     """Hint each time work since the user's message or the last rewind grows by this. 0: off."""
+    hint_cap: int = 2
+    """Most unheeded hints per user message. Each one also doubles the hint thresholds; a
+    rewind by the model resets both."""
     rewind_nudge: bool = False
     """A short context-size nudge after every tool step instead of the work hint."""
     stream: bool = True
@@ -199,6 +211,20 @@ class _Prepared:
     tool: Tool[Any] | None
     args: ToolParams | None
     error: str | None
+
+
+@dataclass
+class _HintState:
+    """Rewind-hint bookkeeping for one user message (see ``Engine._with_hints``)."""
+
+    given: int = 0
+    """Hints given since the user's message or the model's last rewind."""
+    scale: int = 1
+    """Multiplier on the hint thresholds; doubles with each unheeded hint."""
+    detour_start: str | None = None
+    """The step whose call failed first, while a detour is open."""
+    failed: set[str] = field(default_factory=set[str])
+    """Signatures of the calls that failed in the open detour."""
 
 
 class _StepContext:
@@ -330,7 +356,7 @@ class Engine:
         """Memory and skills as of engine start (or the last :meth:`set_modes`), frozen so
         the system prompt stays the same all session."""
         self.end_turn_requested = False
-        self._error_hinted = False  # the failed-call hint goes out once per user message
+        self._hints = _HintState()  # per user message
         if self.session.path is not None:
             self.data_dir = self.session.path.with_suffix("")
         else:
@@ -430,7 +456,7 @@ class Engine:
         await self._close_episode(tail=())
         user_entry = self.session.append(user, tags=tags)
         self.end_turn_requested = False
-        self._error_hinted = False
+        self._hints = _HintState()
         if from_user:
             self._turns_unreviewed += 1
         # Only the first request answers the user; tool follow-ups, sub-agents and
@@ -685,7 +711,7 @@ class Engine:
             collapse_failed_calls=False,
             collapse_edit_episodes=False,
             trim_hints=False,
-            error_hints=False,
+            detour_hints=False,
             work_hint_tokens=0,
             rewind_nudge=False,
             stream=False,
@@ -1008,7 +1034,7 @@ class Engine:
                     for n, (item, result) in enumerate(zip(group, results, strict=True))
                 ]
                 start = end
-                self._log_results(done, prepared, logged, work_before)
+                self._log_results(done, prepared, logged, work_before, entry.id)
         except asyncio.CancelledError:
             for item in prepared:
                 if item.call.id not in logged:
@@ -1036,13 +1062,18 @@ class Engine:
         prepared: Sequence[_Prepared],
         logged: set[str],
         work_before: int,
+        step_id: str,
     ) -> None:
         for index, item, result in done:
             tool_message = ToolMessage(
                 tool_call_id=item.call.id,
                 name=item.call.name,
                 content=self._with_hints(
-                    item, result, last=index == len(prepared) - 1, work_before=work_before
+                    item,
+                    result,
+                    last=index == len(prepared) - 1,
+                    work_before=work_before,
+                    step_id=step_id,
                 ),
                 is_error=result.is_error,
             )
@@ -1064,42 +1095,88 @@ class Engine:
             return ToolResult.error(f"{item.call.name} failed: {type(exc).__name__}: {exc}")
 
     def _with_hints(
-        self, item: _Prepared, result: ToolResult, *, last: bool, work_before: int
+        self,
+        item: _Prepared,
+        result: ToolResult,
+        *,
+        last: bool,
+        work_before: int,
+        step_id: str,
     ) -> tuple[ContentPart, ...]:
         """Add at most one rewind hint to a tool result (ported from rewind-pi).
 
-        A failed call gets the detour hint (once per user message), large output
-        the trim hint; otherwise the step's last result may get the work hint,
-        each time the work since the user's message or the last rewind passes
-        another ``work_hint_tokens`` (or, with ``rewind_nudge``, a size line).
+        Hints come when acting on them pays, not at every chance, so they aren't
+        learned to be ignored:
+
+        - detour: a failure opens a detour (no hint yet); when a later call does
+          what failed (same program, or same tool and target), the hint names
+          the point before the failure and the size, if it's worth a rewind;
+        - trim: large command output (``trim_hint_tools``), not file reads;
+        - work: on the step's last result, each time the work since the user's
+          message or the last rewind passes another ``work_hint_tokens`` (or,
+          with ``rewind_nudge``, a size line every step).
+
+        At most ``hint_cap`` unheeded hints per user message; each one doubles
+        the thresholds, and a rewind by the model resets both.
         """
         config = self.config
-        if (
-            self.tools.get("rewind") is None
-            or item.call.name in rewind_tool.REWIND_TOOLS
-            or item.error
-        ):
+        if self.tools.get("rewind") is None or item.error:
             return result.content
+        hints = self._hints
+        if item.call.name in rewind_tool.REWIND_TOOLS:
+            if item.call.name != "rewind_points" and not result.is_error:
+                self._hints = _HintState()  # it rewound: hints are working, start afresh
+            return result.content
+        signature = _call_signature(item.call)
+        if result.is_error and config.detour_hints and signature:
+            if hints.detour_start is None or hints.detour_start not in self.session:
+                hints.detour_start, hints.failed = step_id, set()
+            hints.failed |= signature
         hint = ""
         text = joined_text(result.content)
-        if result.is_error and config.error_hints and not self._error_hinted:
-            self._error_hinted = True
-            hint = ERROR_HINT
-        elif config.trim_hints and (
-            len(text) >= config.trim_hint_chars or text.count("\n") >= config.trim_hint_lines
+        if not result.is_error and hints.detour_start is not None and signature & hints.failed:
+            hint = self._detour_hint(hints.detour_start, item, result)
+            hints.detour_start, hints.failed = None, set()
+        if (
+            not hint
+            and config.trim_hints
+            and item.call.name in config.trim_hint_tools
+            and (
+                len(text) >= config.trim_hint_chars * hints.scale
+                or text.count("\n") >= config.trim_hint_lines * hints.scale
+            )
         ):
             hint = TRIM_HINT
-        elif last:
+        if not hint and last:
             work = self._work_since_rewind() + estimate_tokens(
                 ToolMessage(tool_call_id=item.call.id, name=item.call.name, content=result.content)
             )
-            if config.rewind_nudge:
-                hint = NUDGE.format(context=_human(self._context_size()), size=_human(work))
-            elif config.work_hint_tokens > 0 and (
-                work // config.work_hint_tokens > work_before // config.work_hint_tokens
-            ):
+            threshold = config.work_hint_tokens * hints.scale
+            if config.rewind_nudge:  # a size line every step: not capped or counted
+                nudge = NUDGE.format(context=_human(self._context_size()), size=_human(work))
+                return (*result.content, TextPart(text=nudge))
+            if threshold > 0 and work // threshold > work_before // threshold:
                 hint = WORK_HINT.format(size=_human(work))
-        return (*result.content, TextPart(text=hint)) if hint else result.content
+        if not hint or hints.given >= config.hint_cap:
+            return result.content
+        hints.given += 1
+        hints.scale *= 2
+        return (*result.content, TextPart(text=hint))
+
+    def _detour_hint(self, start_id: str, item: _Prepared, result: ToolResult) -> str:
+        """The detour hint from the failed step ``start_id`` to now, or "" if not worth it."""
+        if start_id not in self.session:
+            return ""  # rewound or cleaned away meanwhile
+        view = self.session.view
+        start = self.session.index(start_id)
+        if start == 0:
+            return ""
+        size = sum(estimate_tokens(e.message) for e in view[start:]) + estimate_tokens(
+            ToolMessage(tool_call_id=item.call.id, name=item.call.name, content=result.content)
+        )
+        if size < self.config.detour_hint_tokens * self._hints.scale:
+            return ""
+        return DETOUR_HINT.format(size=_human(size), point=view[start - 1].id)
 
     def _work_since_rewind(self, before: str | None = None) -> int:
         """Estimated tokens after the user's latest message or the latest rewind.
@@ -1208,6 +1285,96 @@ class Engine:
 
 def _concurrent(item: _Prepared) -> bool:
     return item.tool is not None and item.error is None and item.tool.concurrent
+
+
+_SKIPPED_WORDS = frozenset(
+    [
+        "sudo",
+        "env",
+        "time",
+        "nice",
+        "exec",
+        "command",
+        "uv",
+        "uvx",
+        "poetry",
+        "pdm",
+        "hatch",
+        "pipx",
+        "npx",
+        "run",
+        "xargs",
+    ]
+)  # wrappers in front of the program that matters (`uv run pytest` is pytest)
+_TRIVIAL_PROGRAMS = frozenset(
+    [
+        "cd",
+        "echo",
+        "printf",
+        "true",
+        "false",
+        "test",
+        "[",
+        "ls",
+        "cat",
+        "head",
+        "tail",
+        "grep",
+        "set",
+        "export",
+        "which",
+        "type",
+        "sleep",
+        "wc",
+        "sort",
+        "pwd",
+        "mkdir",
+        "rm",
+        "status",
+    ]
+)  # failing or not, these say nothing about whether a detour is over
+
+
+def _call_signature(call: ToolCall) -> set[str]:
+    """What a call does, for matching a later success to an earlier failure.
+
+    bash: the programs it runs (``python -m X`` counts as X; version suffixes
+    dropped, so python3.12 is python). Other tools: name and first argument.
+    """
+    try:
+        args: object = json.loads(call.arguments or "{}")
+    except json.JSONDecodeError:
+        return set()
+    if not isinstance(args, dict):
+        return set()
+    values = cast(dict[str, object], args)
+    if call.name == "bash":
+        command = values.get("command")
+        return _programs(command) if isinstance(command, str) else set()
+    first = next((v for v in values.values() if isinstance(v, str) and v), "")
+    return {f"{call.name}:{first}"}
+
+
+def _programs(command: str) -> set[str]:
+    found: set[str] = set()
+    for segment in re.split(r"&&|\|\||[;|\n]", command):
+        words = segment.split()
+        index = 0
+        while index < len(words) and (
+            words[index] in _SKIPPED_WORDS
+            or words[index].startswith("-")
+            or re.match(r"[A-Za-z_]\w*=", words[index])
+        ):
+            index += 1
+        if index >= len(words):
+            continue
+        program = words[index].rsplit("/", 1)[-1]
+        if re.fullmatch(r"python[\d.]*", program) and words[index + 1 : index + 2] == ["-m"]:
+            program = words[index + 2] if index + 2 < len(words) else program
+        program = re.sub(r"[\d.]+$", "", program) or program
+        if program not in _TRIVIAL_PROGRAMS:
+            found.add(program)
+    return found
 
 
 def _human(tokens: int) -> str:

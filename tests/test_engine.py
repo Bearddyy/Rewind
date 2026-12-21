@@ -188,7 +188,8 @@ def test_rewind_must_be_alone(tmp_path: Path) -> None:
 
 
 def test_large_output_gets_trim_hint(tmp_path: Path) -> None:
-    engine, _ = make_engine(tmp_path, [says(call("bash", command="seq 1 2000")), says(text="ok")])
+    big = says(call("bash", command=f"yes {'x' * 99} | head -n 60"))  # ~6000 chars
+    engine, _ = make_engine(tmp_path, [big, says(text="ok")])
     run(engine.run("x"))
     assert "trim_last" in tool_text(engine.session.messages()[2])
 
