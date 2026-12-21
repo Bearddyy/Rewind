@@ -131,18 +131,19 @@ def panel(image: Image.Image, box: tuple[int, int, int, int], title: str, subtit
 
 
 def glitch_frame(image: Image.Image, frame: int) -> Image.Image:
-    if frame not in (0, 5, 6):
+    # Hold the diagram still most of the time. When it glitches, move the whole
+    # image slightly right and offset the colour channels instead of drawing
+    # scan lines through the content.
+    # One short glitch per loop; the diagram stays still for the rest of the loop.
+    if frame != 0:
         return image
-    result = image.copy()
-    width, height = image.size
-    for top, bottom, dx in ((170, 184, -5), (360, 378, 5), (535, 548, -3)):
-        if bottom > height:
-            continue
-        strip = image.crop((0, top, width, bottom))
-        result.paste(ImageChops.offset(strip, dx, 0), (0, top))
-    draw = ImageDraw.Draw(result)
-    draw.line((0, 169, width, 169), fill=RED if frame in (0, 5) else CYAN, width=2)
-    draw.line((0, 379, width, 379), fill=CYAN if frame in (0, 5) else RED, width=2)
+    red, green, blue = image.split()
+    coloured = Image.merge(
+        "RGB",
+        (ImageChops.offset(red, -4, 0), green, ImageChops.offset(blue, 4, 0)),
+    )
+    result = Image.new("RGB", image.size, BLUE)
+    result.paste(coloured, (4, 0))
     return result
 
 
@@ -157,8 +158,12 @@ def context_diagram() -> list[Image.Image]:
         ("> Fix the failing test.", CYAN),
         ('assistant → bash {"command": "pytest"}', WHITE),
         ("tool → 12 failed · 84 lines of output", MUTED),
+        ("  AssertionError: expected 48, got 47", RED),
+        ("  ... traceback and repeated pytest output ...", MUTED),
         ("assistant → \"I'll inspect the failure.\"", WHITE),
-        ("... bulky output and a finished detour ...", RED),
+        ('assistant → bash {"command": "git diff"}', WHITE),
+        ("tool → 63 more lines of output", MUTED),
+        ("... finished detour: inspected the same test again ...", RED),
     ]
     y = 155
     for value, colour in left:
@@ -178,7 +183,8 @@ def context_diagram() -> list[Image.Image]:
         16, MUTED,
     )
     text(draw, (28, 697), "Schematic · token counts are estimates", 13, MUTED)
-    frames = [glitch_frame(base, i) for i in range(8)]
+    # A long hold makes the glitch a brief accent rather than constant motion.
+    frames = [glitch_frame(base, i) for i in range(16)]
     return frames
 
 
@@ -223,16 +229,17 @@ def tools_diagram() -> list[Image.Image]:
         16, MUTED,
     )
     text(draw, (28, 797), "Open a folded entry to see the original calls and results.", 13, MUTED)
-    frames = [glitch_frame(base, i) for i in range(8)]
+    frames = [glitch_frame(base, i) for i in range(16)]
     return frames
 
 
 def main() -> None:
-    durations = [180] * 4 + [120, 180, 120, 180]
+    splash_durations = [180] * 4 + [120, 180, 120, 180]
+    diagram_durations = [180] * 16
     splash_frames = [splash_frame(i in (0, 4, 6), 2 if i == 6 else 0) for i in range(8)]
-    save_gif("rewind-splash.gif", splash_frames, durations)
-    save_gif("rewind-context.gif", context_diagram(), durations)
-    save_gif("rewind-tools.gif", tools_diagram(), durations)
+    save_gif("rewind-splash.gif", splash_frames, splash_durations)
+    save_gif("rewind-context.gif", context_diagram(), diagram_durations)
+    save_gif("rewind-tools.gif", tools_diagram(), diagram_durations)
     for path in sorted(OUT.glob("*.gif")):
         print(path.relative_to(ROOT), path.stat().st_size, "bytes")
 
