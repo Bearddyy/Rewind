@@ -81,7 +81,7 @@ INSTRUCTION_LINE = "\nLast user instruction: {text}"
 INSTRUCTION_HEAD = 200
 INSTRUCTION_TAIL = 100
 """A hint repeats the user's latest instruction, its middle cut if it is longer than these."""
-NUDGE = "\n[rewind] {context} context ({size} this turn). Consider rewinding."
+NUDGE = "{context} context, {size} of it this turn. Perhaps rewind and summarise what is done."
 REVIEW_TOOLS = frozenset({"memory", "skill_view", "skill_manage"})
 """What the background review may call (the others stay in its schema, for the cache)."""
 LEARNING_WRITES = frozenset({"memory", "skill_manage"})
@@ -233,6 +233,8 @@ class _HintState:
     """Signatures of the calls that failed in the open detour."""
     pending: str = ""
     """The current step's hint, sent as a message once all its results are in."""
+    pending_capped: bool = True
+    """False for the nudge: it comes every step, outside the cap."""
 
 
 class _StepContext:
@@ -1126,11 +1128,11 @@ class Engine:
           the point before the failure and the size, if it's worth a rewind;
         - trim: large command output (``trim_hint_tools``), not file reads;
         - work: on the step's last result, each time the work since the user's
-          message or the last rewind passes another ``work_hint_tokens``.
+          message or the last rewind passes another ``work_hint_tokens`` (or,
+          with ``rewind_nudge``, a size line every step, outside the cap).
 
         The step's first hint goes out after its results, as a message of its own
-        (``_give_hint``). Returns the result's content: unchanged, except that
-        ``rewind_nudge`` adds a size line to the step's last result.
+        (``_give_hint``). Returns the result's content, unchanged.
         """
         config = self.config
         if self.tools.get("rewind") is None or item.error:
@@ -1167,14 +1169,17 @@ class Engine:
             start = self._work_start()
             work = self._work_since_rewind() + size
             if config.rewind_nudge:  # a size line every step: not capped or counted
-                nudge = NUDGE.format(context=_human(self._context_size()), size=_human(work))
-                return (*result.content, TextPart(text=nudge))
+                if not hints.pending:
+                    context = _human(self._context_size() + size)
+                    hints.pending = NUDGE.format(context=context, size=_human(work))
+                    hints.pending_capped = False
+                return result.content
             threshold = config.work_hint_tokens * hints.scale
             if threshold > 0 and work // threshold > work_before // threshold:
                 point = self.session.view[start - 1].id if start > 0 else "drop_work"
                 hint = WORK_HINT.format(size=_human(work), point=point)
         if hint and not hints.pending:
-            hints.pending = hint
+            hints.pending, hints.pending_capped = hint, True
         return result.content
 
     def _give_hint(self) -> None:
@@ -1184,10 +1189,13 @@ class Engine:
         taken: ``_drop_transient`` removes it."""
         hints = self._hints
         hint, hints.pending = hints.pending, ""
-        if not hint or hints.given >= self.config.hint_cap:
+        if not hint:
             return
-        hints.given += 1
-        hints.scale *= 2
+        if hints.pending_capped:
+            if hints.given >= self.config.hint_cap:
+                return
+            hints.given += 1
+            hints.scale *= 2
         text = f"{rewind_tool.HINT_PREFIX} {hint}"
         if instruction := self._last_instruction():
             text += INSTRUCTION_LINE.format(text=instruction)

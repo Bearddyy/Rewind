@@ -40,6 +40,7 @@ TRUST_LINE = (
 HINT_TAG = "rewind-hint"
 """On the engine's ``[Rewind.]`` hint messages: user-role, but not the user (see ``is_hint``)."""
 HINT_PREFIX = "[Rewind.]"
+TRIMMED = "[output removed from context]"
 THINKING_HEAD = 1700
 THINKING_TAIL = 300
 """A kept rewind step keeps this much of its thinking, start and end, with "..." between."""
@@ -141,7 +142,7 @@ class Rewind(Tool[RewindParams]):
         if not summary:
             return ToolResult.error("summary is required (it is your memory of what is removed)")
         if to == "trim_last":
-            return self._trim(ctx, current, summary, call)
+            return self._trim(ctx, current, summary)
         if len(ctx.step_message.tool_calls) > 1:
             return ToolResult.error(
                 "rewind must be the only tool call in your response (except to='trim_last'). "
@@ -176,69 +177,59 @@ class Rewind(Tool[RewindParams]):
             ctx.end_turn()
         return ToolResult.text("Rewinding.")
 
-    def _trim(self, ctx: ToolContext, current: int, summary: str, call: ToolCall) -> ToolResult:
+    def _trim(self, ctx: ToolContext, current: int, summary: str) -> ToolResult:
+        """Swap the previous step's output for the summary.
+
+        Like a rewind that carries on, the trimming step stays as the model made it
+        (its thinking capped by ``kept_thinking``), with its result and any hint
+        before it, so the model sees it trimmed the output itself.
+        """
         view = ctx.session.view
         previous = previous_step(view, before_hints(view, current))
         if previous is None or not previous.results:
             return ToolResult.error("trim_last: there is no tool step right before this one.")
         result_ids = [e.id for e in previous.results]
         step = ctx.step
-        stand_in = text_parts(f"[output removed from context] {summary}")
+        # The summary goes in the first result only; the others point to it.
         stand_ins = [
-            ToolMessage(tool_call_id="", name="", content=stand_in) for _ in previous.results
+            text_parts(f"{TRIMMED} {summary}" if n == 0 else f"{TRIMMED} (summary above)")
+            for n in range(len(result_ids))
         ]
-        if (freed := saving(previous.results, stand_ins)) < MIN_SAVING:
+        placeholders = [ToolMessage(tool_call_id="", name="", content=c) for c in stand_ins]
+        if (freed := saving(previous.results, placeholders)) < MIN_SAVING:
             return _skipped(freed, previous.results)
+        size = sum(estimate_tokens(e.message) for e in previous.results)
 
         async def apply() -> None:
             session = ctx.session
             view = session.view
             first = session.index(result_ids[0])
             trimmed: list[MessageEntry] = []
-            for entry_id in result_ids:
+            for entry_id, stand_in in zip(result_ids, stand_ins, strict=True):
                 old = session.get(entry_id)
                 message = old.message
                 assert isinstance(message, ToolMessage)
                 trimmed.append(
                     MessageEntry(
                         id=old.id,
-                        message=ToolMessage(
-                            tool_call_id=message.tool_call_id,
-                            name=message.name,
-                            content=stand_in,
-                            is_error=message.is_error,
-                        ),
+                        message=message.model_copy(update={"content": stand_in}),
                         tags=(*old.tags, "trimmed"),
                     )
                 )
-            start = session.index(step.id)
-            end = step_end(view, start)
-            message = ctx.step_message
-            others = tuple(c for c in message.tool_calls if c.id != call.id)
-            current_step: list[MessageEntry] = []
-            if others:
-                current_step.append(
-                    MessageEntry(
-                        id=step.id,
-                        message=AssistantMessage(
-                            content=message.content, reasoning=message.reasoning, tool_calls=others
-                        ),
-                        tags=step.tags,
-                    )
+            rest = list(view[first + len(result_ids) :])
+            at = session.index(step.id) - first - len(result_ids)
+            kept = rest[at]
+            message = kept.message
+            assert isinstance(message, AssistantMessage)
+            thinking = kept_thinking(message.reasoning)
+            if thinking != message.reasoning:
+                rest[at] = kept.model_copy(
+                    update={"message": message.model_copy(update={"reasoning": thinking})}
                 )
-                for entry in view[start + 1 : end]:
-                    result = entry.message
-                    if isinstance(result, ToolMessage) and result.tool_call_id != call.id:
-                        current_step.append(entry)
-            between = list(view[first + len(result_ids) : start])
-            if not current_step:  # nothing of this step stays, so neither does its hint
-                between = [e for e in between if not is_hint(e)]
-            session.cut(
-                view[first].id, [*trimmed, *between, *current_step, *view[end:]], reason="trim"
-            )
+            session.cut(view[first].id, [*trimmed, *rest], reason="trim")
 
         ctx.after_step(apply)
-        return ToolResult.text("Trimmed.")
+        return ToolResult.text(f"Trimmed: removed ~{size} tokens of output.\n{TRUST_LINE}")
 
 
 class RewindPointsParams(ToolParams):

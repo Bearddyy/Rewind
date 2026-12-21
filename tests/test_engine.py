@@ -167,9 +167,11 @@ def test_trim_last_alongside_next_call(tmp_path: Path) -> None:
     )
     run(engine.run("count"))
     messages = engine.session.messages()
-    assert shape(messages) == ["U", "A:bash", "T:bash", "A:bash", "T:bash", "A"]
+    # The trimming step stays as made, both calls and both results.
+    assert shape(messages) == ["U", "A:bash", "T:bash", "A:rewind,bash", "T:rewind", "T:bash", "A"]
     assert tool_text(messages[2]) == "[output removed from context] succeeded"
-    assert tool_text(messages[4]).strip() == "next"
+    assert tool_text(messages[4]).startswith("Trimmed: removed ~")
+    assert tool_text(messages[5]).strip() == "next"
 
 
 def test_rewind_must_be_alone(tmp_path: Path) -> None:

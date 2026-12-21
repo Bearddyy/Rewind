@@ -69,7 +69,7 @@ PLAIN = "\n".join([_HEADER, _TOOLS, _FOOTER])
 """Baseline prompt without rewind features (for evals)."""
 
 REFLECT = """\
-[Rewind. engine, not the user] Turn over, reply sent. Rewind it before the next message? \
+[Rewind.] Turn over, reply sent. Rewind it before the next message? \
 Everything after the point goes. keep_reply is required: true keeps your reply's text as \
 sent, after the summary (its thinking goes); false and the summary replaces it. If you were \
 asked to do or answer something, restate the answer in the summary.
@@ -94,7 +94,7 @@ REFLECT_RETRY = (
 STEP_CUTOFF = "[Thinking limit reached. Answer now: make your tool call, or reply.]"
 """Appended to thinking cut off at ``step_thinking_cap`` (the review uses this)."""
 
-_REVIEW_HEAD = "[Rewind. engine, not the user] Background review; the user won't see this.\n"
+_REVIEW_HEAD = "[Rewind.] Background review; the user won't see this.\n"
 
 _MEMORY_REVIEW_BODY = """\
 Memory: anything above worth knowing in future sessions? Save with memory(...) only what \

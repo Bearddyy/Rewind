@@ -306,7 +306,7 @@ class AgentPool:
 def notes(messages: Sequence[str], ended: Sequence[SubAgent]) -> str:
     """The note an agent gets: messages from its parent, then its sub-agents' results."""
     parts = [f"{MESSAGE_PREFIX}\n{text}" for text in messages]
-    parts += [f"[Rewind. engine] {a.result}" for a in ended]
+    parts += [f"[Rewind.] {a.result}" for a in ended]
     return "\n\n".join(parts)
 
 

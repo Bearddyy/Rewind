@@ -168,26 +168,26 @@ def test_work_hint_fires_each_time_work_passes_the_threshold(tmp_path: Path) -> 
 
 
 def test_nudge_replaces_the_work_hint(tmp_path: Path) -> None:
-    engine, _ = make_engine(
+    engine, provider = make_engine(
         tmp_path,
         [says(call("bash", command="echo hi")), says(text="ok")],
         rewind_nudge=True,
     )
     asyncio.run(engine.run("go"))
-    (text,) = results(list(engine.session.messages()))
-    assert "Consider rewinding." in text and "this turn" in text
+    (nudge,) = hints(provider)
+    assert nudge.startswith("[Rewind.] ") and "of it this turn. Perhaps rewind" in nudge
+    assert results(list(engine.session.messages())) == ["hi"]  # the output is left alone
 
 
 def test_no_hints_without_the_rewind_tool(tmp_path: Path) -> None:
-    engine, _ = make_engine(
+    engine, provider = make_engine(
         tmp_path,
         [says(call("bash", command="false")), says(text="ok")],
         tools=("bash",),
         rewind_nudge=True,
     )
     asyncio.run(engine.run("go"))
-    (text,) = results(list(engine.session.messages()))
-    assert "[rewind]" not in text
+    assert hints(provider) == [""]
 
 
 def test_note_lists_calls_but_not_failed_ones(tmp_path: Path) -> None:
@@ -258,7 +258,7 @@ def test_a_trim_freeing_too_little_isnt_made(tmp_path: Path, monkeypatch: Any) -
     assert results(list(engine.session.messages())) == ["hi"]
 
 
-def test_trim_last_looks_past_a_hint_and_takes_it_along(tmp_path: Path) -> None:
+def test_a_trim_stays_as_made_after_its_hint(tmp_path: Path) -> None:
     engine, provider = make_engine(
         tmp_path,
         [
@@ -270,11 +270,35 @@ def test_trim_last_looks_past_a_hint_and_takes_it_along(tmp_path: Path) -> None:
     )
     asyncio.run(engine.run("go"))
     assert hints(provider)[0].startswith("[Rewind.] That output was ~")
-    # The trim step leaves nothing behind, so its hint goes with it.
     messages = engine.session.messages()
-    assert shape(messages) == ["U", "A:bash", "T:bash", "A"]
+    assert shape(messages) == ["U", "A:bash", "T:bash", "U", "A:rewind", "T:rewind", "A"]
     assert tool_text(messages[2]) == "[output removed from context] 50 lines of x"
-    assert "transient" not in [getattr(e, "reason", None) for e in engine.session.entries]
+    hint = messages[3]
+    assert isinstance(hint, UserMessage) and joined_text(hint.content) == hints(provider)[0]
+    note = tool_text(messages[5])
+    assert note.startswith("Trimmed: removed ~") and rewind_tool.TRUST_LINE in note
+
+
+def test_a_trim_puts_the_summary_in_the_first_result_only(tmp_path: Path) -> None:
+    thinking = "a" * 1700 + "b" * 1000 + "c" * 300
+    trim = AssistantMessage(
+        content="",
+        reasoning=thinking,
+        tool_calls=(call("rewind", to="trim_last", summary="two big outputs"),),
+    )
+    two = says(
+        call("bash", command=f"yes {'x' * 99} | head -n 30"),
+        call("bash", command=f"yes {'y' * 99} | head -n 30"),
+    )
+    engine, _ = make_engine(tmp_path, [two, trim, says(text="done")], trim_hints=False)
+    asyncio.run(engine.run("go"))
+    messages = engine.session.messages()
+    assert shape(messages) == ["U", "A:bash,bash", "T:bash", "T:bash", "A:rewind", "T:rewind", "A"]
+    assert tool_text(messages[2]) == "[output removed from context] two big outputs"
+    assert tool_text(messages[3]) == "[output removed from context] (summary above)"
+    kept = messages[4]
+    assert isinstance(kept, AssistantMessage)
+    assert kept.reasoning == "a" * 1700 + " ... " + "c" * 300
 
 
 def test_hints_are_not_the_user(tmp_path: Path) -> None:

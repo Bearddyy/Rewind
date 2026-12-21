@@ -172,7 +172,7 @@ def test_reflection_replaces_the_whole_turn_with_the_summary(tmp_path: Path) -> 
     assert "seq 48" in last_reply(engine).content  # the code-written note
     question = provider.requests[-1].messages[-1]
     assert isinstance(question, UserMessage)
-    assert "[Rewind. engine, not the user]" in joined_text(question.content)
+    assert joined_text(question.content).startswith("[Rewind.] Turn over")
 
 
 def test_reflection_on_a_turn_without_tools(tmp_path: Path) -> None:
@@ -258,7 +258,7 @@ class SlowReflection(FakeProvider):
         self, request: CompletionRequest, on_delta: DeltaListener | None = None
     ) -> Completion:
         last = request.messages[-1]
-        if isinstance(last, UserMessage) and "Rewind. engine" in joined_text(last.content):
+        if isinstance(last, UserMessage) and "Turn over, reply sent" in joined_text(last.content):
             await asyncio.sleep(self.delay)
         return await super().complete(request, on_delta)
 
