@@ -227,7 +227,9 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
   border-bottom: 1px dashed var(--muted);
 }
 .agent-pane .head .id { color: var(--cyan); }
-.agent-pane .head .task { flex: 1; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent-pane .head .task { flex: 1; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.agent-pane .head { flex-wrap: wrap; }
+.agent-pane .head .task.open { white-space: normal; overflow-wrap: anywhere; color: var(--fg); order: 3; flex-basis: 100%; }
 .agent-pane .head .state { white-space: nowrap; }
 .agent-pane .head .state.running { color: var(--cyan); animation: dither 0.8s steps(3) infinite; }
 .agent-pane .head .state.ended { color: var(--muted); }
@@ -498,11 +500,10 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
   #transcript { padding: 8px 12px 20px; }
   #composer { padding-left: 10px; padding-right: 10px; }
   .btn.send, .btn.stop { padding: 6px 10px; }
-  /* narrow columns: the task is the pane's first message, so the head drops it and wraps */
+  /* narrow columns: "a1: task…" and stop on the first row, the state on the second */
   .agent-pane .head { flex-wrap: wrap; row-gap: 2px; padding: 4px 6px; }
   .agent-pane .head .id { white-space: nowrap; }
-  .agent-pane .head .task { display: none; }
-  .agent-pane .head .state { white-space: normal; }
+  .agent-pane .head .state { white-space: normal; order: 4; flex-basis: 100%; }
   .agent-pane .body { padding: 4px 6px 10px; font-size: 13px; }
 }
 

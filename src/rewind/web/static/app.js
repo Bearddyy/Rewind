@@ -502,8 +502,13 @@ function renderAgentHead(pane, agent) {
   const stateText = ended && status === "done" ? "✓ done · result waiting" : AGENT_STATE[status] || status;
   pane.classList.toggle("leaving", agent.leaving);
   const parts = [
-    el("span", { class: "id", text: parent ? `${id} ← ${parent}` : id }),
-    el("span", { class: "task", title: `${task}\n(${model})`, text: task }),
+    el("span", { class: "id", text: `${parent ? `${id} ← ${parent}` : id}:` }),
+    el("span", {
+      class: `task${agent.taskOpen ? " open" : ""}`,
+      title: `${task}\n(${model})`,
+      text: task,
+      onclick: () => { agent.taskOpen = !agent.taskOpen; renderAgentHead(pane, agent); }, // all of it, wrapped
+    }),
     el("span", { class: `state ${status}${ended ? " ended" : ""}`, text: stateText }),
   ];
   if (!ended)
