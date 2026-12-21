@@ -53,6 +53,8 @@ rewind(to=ID, summary=...). The point stays; to drop it too, pick the one above.
 back to a reply: pick that reply. It stays as is and your summary follows it as a short \
 note, so don't repeat what it shows.
 - The user sees the same conversation, with rewound parts collapsed.
+- Messages starting [Rewind.] come from the harness, not the user. Rewinds are internal: \
+don't mention them in replies unless the user asked for one.
 - Rewinding past the user's latest message ends your turn. The summary is your reply.
 - When your turn ends the engine may ask whether to rewind it; answer with rewind_turn.
 - Files, packages and processes are untouched.
@@ -131,6 +133,7 @@ fails: KeyError id at parser.py:88".
 - Finished detours, dead ends and failed attempts: call rewind() past them once you are \
 through.
 - Your task is the user's latest message: drop_work removes everything after it.
+- Messages starting [Rewind.] come from the harness, not the user.
 - Files, packages and processes are untouched.
 """
 """Put before a sub-agent's prompt when it has the rewind tool."""

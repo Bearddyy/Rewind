@@ -42,7 +42,7 @@ from rewind.messages import (
 from rewind.plugins import load_plugins
 from rewind.session import CutEntry, Entry, MessageEntry, Session
 from rewind.store import SessionInfo, SessionLocked, SessionStore
-from rewind.tools.rewind import SUMMARY_TAG
+from rewind.tools.rewind import HINT_TAG, SUMMARY_TAG
 
 
 def out(text: str = "") -> None:
@@ -80,7 +80,8 @@ def show_fold(fold: Fold, depth: int = 0) -> None:
             continue
         message = item.message
         if isinstance(message, UserMessage):
-            prefix = "// engine: " if REFLECTION_TAG in item.tags else "> "
+            engine = REFLECTION_TAG in item.tags or HINT_TAG in item.tags
+            prefix = "// engine: " if engine else "> "
             dim(prefix + joined_text(message.content), theme.CYAN)
         elif isinstance(message, AssistantMessage):
             if message.reasoning:

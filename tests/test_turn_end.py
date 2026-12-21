@@ -23,6 +23,14 @@ def first_reply_id(engine: Engine) -> str:
     return engine.session.view[1].id
 
 
+def kept_call(message: object) -> dict[str, Any]:
+    """The arguments of a kept rewind step's call."""
+    assert isinstance(message, AssistantMessage)
+    (rewind_call,) = message.tool_calls
+    assert rewind_call.name == "rewind"
+    return json.loads(rewind_call.arguments)
+
+
 def last_reply(engine: Engine) -> AssistantMessage:
     message = engine.session.view[-1].message
     assert isinstance(message, AssistantMessage)
@@ -65,11 +73,15 @@ def test_rewinding_past_the_turn_ends_it_with_the_summary_as_the_reply(tmp_path:
     assert SUMMARY_TAG in engine.session.view[-1].tags
 
 
-def test_continuing_rewind_keeps_a_short_call_and_puts_the_summary_in_the_note(
-    tmp_path: Path,
-) -> None:
+def test_continuing_rewind_stays_as_the_model_made_it(tmp_path: Path) -> None:
+    """Its call (summary included) and its thinking stay; the note doesn't repeat the summary."""
+
     def rewind_to_first_step() -> AssistantMessage:
-        return says(call("rewind", to=first_reply_id(engine), summary="Checked; fine."))
+        return AssistantMessage(
+            content="",
+            reasoning="The echo was a check I no longer need.",
+            tool_calls=(call("rewind", to=first_reply_id(engine), summary="Checked; fine."),),
+        )
 
     engine, _ = make_engine(
         tmp_path,
@@ -83,10 +95,12 @@ def test_continuing_rewind_keeps_a_short_call_and_puts_the_summary_in_the_note(
     run(engine.run("go"))
     messages = engine.session.messages()
     assert shape(messages) == ["U", "A:bash", "T:bash", "A:rewind", "T:rewind", "A"]
-    rewind_call = messages[3]
-    assert isinstance(rewind_call, AssistantMessage)
-    assert json.loads(rewind_call.tool_calls[0].arguments) == {"to": first_reply_id(engine)}
-    assert "Summary: Checked; fine." in tool_text(messages[4])
+    step = messages[3]
+    assert isinstance(step, AssistantMessage)
+    assert step.reasoning == "The echo was a check I no longer need."
+    assert kept_call(step) == {"to": first_reply_id(engine), "summary": "Checked; fine."}
+    note = tool_text(messages[4])
+    assert note.startswith("Rewound: removed 2 message(s)") and "Checked; fine." not in note
 
 
 def test_rewind_within_the_turn_continues(tmp_path: Path) -> None:
@@ -115,7 +129,8 @@ def test_rewind_turn_mid_turn_is_taken_as_a_plain_rewind(tmp_path: Path) -> None
     assert reply.content == "continued"
     messages = engine.session.messages()
     assert shape(messages) == ["U", "A:rewind", "T:rewind", "A"]
-    assert "Summary: set up" in tool_text(messages[2])
+    assert kept_call(messages[1])["summary"] == "set up"
+    assert tool_text(messages[2]).startswith("Rewound:")
 
 
 # -- end-of-turn reflection ---------------------------------------------------------
@@ -306,7 +321,8 @@ def test_reflection_can_keep_the_reply_after_the_summary(tmp_path: Path) -> None
     messages = engine.session.messages()
     assert shape(messages) == ["U", "A:rewind", "T:rewind", "A"]
     assert last_reply(engine).content == "There are 48 lines."
-    assert "Summary: Counted with seq." in tool_text(messages[2])
+    assert kept_call(messages[1])["summary"] == "Counted with seq."
+    assert tool_text(messages[2]).startswith("Rewound:")
 
 
 def test_reflection_without_keep_reply_gets_one_more_go(tmp_path: Path) -> None:
@@ -414,7 +430,8 @@ def test_keep_reply_drops_only_the_thinking_of_a_tool_less_turn(tmp_path: Path) 
     assert shape(messages) == ["U", "A:rewind", "T:rewind", "A"]
     reply = last_reply(engine)
     assert reply.content == "```\n( o )( o )\n```" and reply.reasoning is None
-    assert "Summary: Drew the art above." in tool_text(messages[2])
+    assert kept_call(messages[1])["summary"] == "Drew the art above."
+    assert tool_text(messages[2]).startswith("Rewound:")
 
 
 def test_check_that_thinks_past_the_cap_is_cut_off_and_made_to_answer(tmp_path: Path) -> None:

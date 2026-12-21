@@ -1,18 +1,30 @@
-"""Rewind hints on tool results, the calls list in notes, and the repeat warning."""
+"""Rewind hints (a [Rewind.] message after a step), the calls list in notes, the repeat warning."""
 
 import asyncio
 from pathlib import Path
 from typing import Any
 
-from helpers import call, make_engine, says, shape, tool_text
+from helpers import FakeProvider, call, make_engine, says, shape, tool_text
 
-from rewind.messages import AssistantMessage, ToolMessage
-from rewind.session import MessageEntry
+from rewind.messages import AssistantMessage, ToolMessage, UserMessage, joined_text
+from rewind.provider import CompletionRequest
 from rewind.tools import rewind as rewind_tool
 
 
 def results(engine_messages: list[object]) -> list[str]:
     return [tool_text(m) for m in engine_messages if isinstance(m, ToolMessage)]  # type: ignore[arg-type]
+
+
+def hint_in(request: CompletionRequest) -> str:
+    """The [Rewind.] hint a request ends with, or ""."""
+    last = request.messages[-1]
+    text = joined_text(last.content) if isinstance(last, UserMessage) else ""
+    return text if text.startswith("[Rewind.]") else ""
+
+
+def hints(provider: FakeProvider) -> list[str]:
+    """The hint each step got: what the request after it ended with."""
+    return [hint_in(r) for r in provider.requests[1:]]
 
 
 def write_tool(tmp_path: Path) -> None:
@@ -24,12 +36,11 @@ def write_tool(tmp_path: Path) -> None:
 
 
 def test_a_failure_alone_gets_no_hint(tmp_path: Path) -> None:
-    engine, _ = make_engine(
+    engine, provider = make_engine(
         tmp_path, [says(call("bash", command="slugtool --check")), says(text="gave up")]
     )
     asyncio.run(engine.run("check it"))
-    (text,) = results(list(engine.session.messages()))
-    assert "[rewind]" not in text
+    assert hints(provider) == [""]
 
 
 def test_detour_hint_when_what_failed_works(tmp_path: Path) -> None:
@@ -40,7 +51,7 @@ def test_detour_hint_when_what_failed_works(tmp_path: Path) -> None:
         user_id.append(engine.session.view[0].id)
         return says(call("rewind", to=user_id[0], summary="slugtool is at bin/; checked"))
 
-    engine, _ = make_engine(
+    engine, provider = make_engine(
         tmp_path,
         [
             says(call("bash", command="slugtool --check")),
@@ -52,17 +63,20 @@ def test_detour_hint_when_what_failed_works(tmp_path: Path) -> None:
         detour_hint_tokens=0,
     )
     asyncio.run(engine.run("check it"))
+    given = hints(provider)
+    assert [bool(h) for h in given] == [False, False, True, False]
+    assert given[2].startswith("[Rewind.] That worked after failing earlier")
+    assert f'rewind(to="{user_id[0]}"' in given[2]
+    assert given[2].endswith("\nLast user instruction: check it")
+    # The detour went; the hint stays before the rewind it prompted, which stays as made.
     view = engine.session.view
-    assert view[0].id == user_id[0]  # the user's message stays; the detour went
-    note = tool_text(view[2].message)
-    assert note.startswith("You rewound") and "slugtool is at bin/" in note
-    logged = [
-        tool_text(e.message)
-        for e in engine.session.entries
-        if isinstance(e, MessageEntry) and isinstance(e.message, ToolMessage)
-    ]
-    hinted = [t for t in logged if "That worked" in t]
-    assert len(hinted) == 1 and f'rewind(to="{user_id[0]}"' in hinted[0]
+    assert view[0].id == user_id[0]
+    assert shape(engine.session.messages()) == ["U", "U", "A:rewind", "T:rewind", "A"]
+    hint = view[1].message
+    assert rewind_tool.is_hint(view[1]) and isinstance(hint, UserMessage)
+    assert joined_text(hint.content) == given[2]
+    note = tool_text(view[3].message)
+    assert note.startswith("Rewound:") and "slugtool --check" in note
 
 
 def test_python_m_and_versions_match_the_program(tmp_path: Path) -> None:
@@ -76,7 +90,7 @@ def test_python_m_and_versions_match_the_program(tmp_path: Path) -> None:
 
 def test_small_detours_get_no_hint(tmp_path: Path) -> None:
     write_tool(tmp_path)
-    engine, _ = make_engine(
+    engine, provider = make_engine(
         tmp_path,
         [
             says(call("bash", command="slugtool --check")),
@@ -85,7 +99,7 @@ def test_small_detours_get_no_hint(tmp_path: Path) -> None:
         ],
     )
     asyncio.run(engine.run("check it"))
-    assert all("[rewind]" not in t for t in results(list(engine.session.messages())))
+    assert hints(provider) == ["", ""]
 
 
 def lines(n: int) -> AssistantMessage:
@@ -95,7 +109,7 @@ def lines(n: int) -> AssistantMessage:
 
 def test_trim_hint_is_for_command_output_not_reads(tmp_path: Path) -> None:
     (tmp_path / "big.txt").write_text("y" * 5000)
-    engine, _ = make_engine(
+    engine, provider = make_engine(
         tmp_path,
         [
             says(call("read", path="big.txt")),
@@ -106,12 +120,16 @@ def test_trim_hint_is_for_command_output_not_reads(tmp_path: Path) -> None:
         work_hint_tokens=0,
     )
     asyncio.run(engine.run("go"))
-    texts = results(list(engine.session.messages()))
-    assert ["Long output" in t for t in texts] == [False, False, True]
+    assert ["trim_last" in h for h in hints(provider)] == [False, False, True]
+    # Not taken: gone once the model moves on, and the output was never touched.
+    assert shape(engine.session.messages()) == [
+        "U", "A:read", "T:read", "A:bash", "T:bash", "A:bash", "T:bash", "A",
+    ]  # fmt: skip
+    assert [getattr(e, "reason", None) for e in engine.session.entries].count("transient") == 1
 
 
 def test_hints_back_off_and_stop_at_the_cap_until_a_rewind(tmp_path: Path) -> None:
-    engine, _ = make_engine(
+    engine, provider = make_engine(
         tmp_path,
         [
             lines(50),  # ~5000 chars: hint; the threshold doubles to 8000
@@ -125,13 +143,11 @@ def test_hints_back_off_and_stop_at_the_cap_until_a_rewind(tmp_path: Path) -> No
         work_hint_tokens=0,
     )
     asyncio.run(engine.run("go"))
-    texts = [t for t in results(list(engine.session.messages())) if "rewound" not in t]
-    hinted = ["Long output" in t for t in texts]
-    assert hinted == [True, False, True, False, True]  # the 4th: capped, then trimmed
+    assert [bool(h) for h in hints(provider)] == [True, False, True, False, False, True]
 
 
 def test_work_hint_fires_each_time_work_passes_the_threshold(tmp_path: Path) -> None:
-    engine, _ = make_engine(
+    engine, provider = make_engine(
         tmp_path,
         [
             says(call("bash", command="printf 'x%.0s' $(seq 300)")),
@@ -144,10 +160,11 @@ def test_work_hint_fires_each_time_work_passes_the_threshold(tmp_path: Path) -> 
         trim_hints=False,
     )
     asyncio.run(engine.run("go"))
-    texts = results(list(engine.session.messages()))
-    hinted = ["tokens of work" in t for t in texts]
+    given = hints(provider)
     # ~90 tokens a step: a hint past 150, then (doubled) past 300
-    assert hinted == [False, True, False, True]
+    assert ["tokens of work" in h for h in given] == [False, True, False, True]
+    user_id = engine.session.view[0].id
+    assert f"tokens of work since {user_id}. Perhaps rewind" in given[1]
 
 
 def test_nudge_replaces_the_work_hint(tmp_path: Path) -> None:
@@ -187,9 +204,9 @@ def test_note_lists_calls_but_not_failed_ones(tmp_path: Path) -> None:
     )
     asyncio.run(engine.run("go"))
     note = results(list(engine.session.messages()))[-1]
+    assert note.startswith("Rewound: removed")
     assert "Calls removed (results gone, effects remain): read(a.txt); bash(echo ok)" in note
     assert "bad" not in note
-    assert "Not a message from the user" in note
 
 
 def test_rewinding_the_same_step_repeatedly_warns(tmp_path: Path) -> None:
@@ -201,7 +218,7 @@ def test_rewinding_the_same_step_repeatedly_warns(tmp_path: Path) -> None:
         ]
     engine, _ = make_engine(tmp_path, [*replies, says(text="stuck")])
     asyncio.run(engine.run("build"))
-    notes = [t for t in results(list(engine.session.messages())) if t.startswith("You rewound")]
+    notes = [t for t in results(list(engine.session.messages())) if t.startswith("Rewound:")]
     assert notes and "rewound this same step 3 times" in notes[-1]
 
 
@@ -239,3 +256,66 @@ def test_a_trim_freeing_too_little_isnt_made(tmp_path: Path, monkeypatch: Any) -
     )
     asyncio.run(engine.run("go"))
     assert results(list(engine.session.messages())) == ["hi"]
+
+
+def test_trim_last_looks_past_a_hint_and_takes_it_along(tmp_path: Path) -> None:
+    engine, provider = make_engine(
+        tmp_path,
+        [
+            lines(50),
+            says(call("rewind", to="trim_last", summary="50 lines of x")),
+            says(text="done"),
+        ],
+        work_hint_tokens=0,
+    )
+    asyncio.run(engine.run("go"))
+    assert hints(provider)[0].startswith("[Rewind.] That output was ~")
+    # The trim step leaves nothing behind, so its hint goes with it.
+    messages = engine.session.messages()
+    assert shape(messages) == ["U", "A:bash", "T:bash", "A"]
+    assert tool_text(messages[2]) == "[output removed from context] 50 lines of x"
+    assert "transient" not in [getattr(e, "reason", None) for e in engine.session.entries]
+
+
+def test_hints_are_not_the_user(tmp_path: Path) -> None:
+    """drop_work and drop_last look past a hint; it never starts a turn or ends work."""
+    engine, provider = make_engine(
+        tmp_path,
+        [
+            lines(50),
+            says(call("rewind", to="drop_last", summary="printed x")),
+            lines(50),
+            says(call("rewind", to="drop_work", summary="printed x twice")),
+            says(text="done"),
+        ],
+        work_hint_tokens=0,
+    )
+    reply = asyncio.run(engine.run("go"))
+    assert reply.content == "done"  # neither rewind went past the user's message
+    assert all(hints(provider)[i] for i in (0, 2))
+    # drop_work: everything after the user's message, the hint before this rewind kept
+    assert shape(engine.session.messages()) == ["U", "U", "A:rewind", "T:rewind", "A"]
+    assert engine.session.messages()[0] == UserMessage.of("go")
+
+
+def test_a_kept_rewind_step_keeps_the_start_and_end_of_long_thinking(tmp_path: Path) -> None:
+    thinking = "a" * 1700 + "b" * 1000 + "c" * 300
+    step = AssistantMessage(
+        content="", reasoning=thinking, tool_calls=(call("rewind", to="drop_work", summary="s"),)
+    )
+    engine, _ = make_engine(
+        tmp_path, [lines(50), step, says(text="done")], work_hint_tokens=0, trim_hints=False
+    )
+    asyncio.run(engine.run("go"))
+    kept = engine.session.messages()[1]
+    assert isinstance(kept, AssistantMessage)
+    assert kept.reasoning == "a" * 1700 + " ... " + "c" * 300
+    assert rewind_tool.kept_thinking("short") == "short"
+
+
+def test_a_long_instruction_is_cut_in_the_middle(tmp_path: Path) -> None:
+    engine, provider = make_engine(tmp_path, [lines(50), says(text="done")], work_hint_tokens=0)
+    asyncio.run(engine.run("start " + "word " * 100 + "end"))
+    line = hints(provider)[0].split("\nLast user instruction: ")[1]
+    assert line.startswith("start word") and line.endswith("word end") and " ... " in line
+    assert len(line) == 200 + len(" ... ") + 100

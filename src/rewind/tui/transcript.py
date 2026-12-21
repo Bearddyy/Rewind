@@ -34,7 +34,7 @@ from rewind.messages import (
 )
 from rewind.provider import Delta
 from rewind.session import MessageEntry
-from rewind.tools.rewind import SUMMARY_TAG
+from rewind.tools.rewind import HINT_TAG, SUMMARY_TAG
 from rewind.tui.images import ascii_art
 
 RESULT_LINES = 60
@@ -362,7 +362,7 @@ class Transcript(VerticalScroll):
         if reflection and top:
             return None  # the engine's end-of-turn question, being asked right now
         if isinstance(message, UserMessage):
-            if NOTE_TAG in item.tags or reflection:
+            if NOTE_TAG in item.tags or reflection or HINT_TAG in item.tags:
                 text = joined_text(message.content)
                 who = (
                     "// from its parent"

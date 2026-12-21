@@ -610,7 +610,7 @@ function renderEntry(entry, results, top) {
     return el("div", { class: "msg engine" }, el("div", { class: "who", text: who }), text);
   }
   if (m.role === "user") {
-    if (reflection) {
+    if (reflection || entry.tags.includes("rewind-hint")) {
       return el("div", { class: "msg engine" }, el("div", { class: "who", text: "// Rewind. engine" }), textOf(m.content));
     }
     return el("div", { class: "msg user" }, textOf(m.content), ...images(m.content));
@@ -636,6 +636,7 @@ const REASONS = {
   "rewind:reflect": ["agent", "end-of-turn rewind"],
   "failed-call": ["auto", "failed call retried"],
   "edit-episode": ["auto", "edits collapsed"],
+  transient: ["auto", "not needed"],
   trim: ["agent", "output trimmed"],
 };
 

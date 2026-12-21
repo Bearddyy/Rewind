@@ -11,6 +11,7 @@ REASONS = {
     "rewind:reflect": "end-of-turn rewind",
     "failed-call": "failed call retried",
     "edit-episode": "edits collapsed",
+    "transient": "not needed",
     "trim": "output trimmed",
 }
 

@@ -37,6 +37,12 @@ KEY_TAG = "rewind-key:"
 TRUST_LINE = (
     "Only context changed. Trust the summary; don't redo the work unless something contradicts it."
 )
+HINT_TAG = "rewind-hint"
+"""On the engine's ``[Rewind.]`` hint messages: user-role, but not the user (see ``is_hint``)."""
+HINT_PREFIX = "[Rewind.]"
+THINKING_HEAD = 1700
+THINKING_TAIL = 300
+"""A kept rewind step keeps this much of its thinking, start and end, with "..." between."""
 
 
 REWIND_TOOLS = frozenset({"rewind", "rewind_points", "rewind_turn"})
@@ -72,6 +78,25 @@ def saving(removed: Sequence[MessageEntry], replacement: Sequence[Message | Mess
         estimate_tokens(m.message if isinstance(m, MessageEntry) else m) for m in replacement
     )
     return sum(estimate_tokens(e.message) for e in removed) - added
+
+
+def is_hint(entry: MessageEntry) -> bool:
+    """An engine hint: a user-role message the user didn't write, never a turn boundary."""
+    return HINT_TAG in entry.tags
+
+
+def before_hints(view: Sequence[MessageEntry], index: int) -> int:
+    """``index``, moved back past any hint messages right before it."""
+    while index > 0 and is_hint(view[index - 1]):
+        index -= 1
+    return index
+
+
+def kept_thinking(reasoning: str | None) -> str | None:
+    """The thinking a kept rewind step keeps: all of it, or its start and end."""
+    if not reasoning or len(reasoning) <= THINKING_HEAD + THINKING_TAIL:
+        return reasoning or None
+    return f"{reasoning[:THINKING_HEAD]} ... {reasoning[-THINKING_TAIL:]}"
 
 
 def _skipped(freed: int, removed: Sequence[MessageEntry]) -> ToolResult:
@@ -134,9 +159,9 @@ class Rewind(Tool[RewindParams]):
             step,
             call,
             summary,
-            to=to,
             stop=stop,
             content=ctx.step_message.content,
+            reasoning=ctx.step_message.reasoning,
             log=ctx.session.entries,
         )
         # Against not rewinding at all (a skipped rewind's own step is dropped too):
@@ -153,7 +178,7 @@ class Rewind(Tool[RewindParams]):
 
     def _trim(self, ctx: ToolContext, current: int, summary: str, call: ToolCall) -> ToolResult:
         view = ctx.session.view
-        previous = previous_step(view, current)
+        previous = previous_step(view, before_hints(view, current))
         if previous is None or not previous.results:
             return ToolResult.error("trim_last: there is no tool step right before this one.")
         result_ids = [e.id for e in previous.results]
@@ -206,6 +231,8 @@ class Rewind(Tool[RewindParams]):
                     if isinstance(result, ToolMessage) and result.tool_call_id != call.id:
                         current_step.append(entry)
             between = list(view[first + len(result_ids) : start])
+            if not current_step:  # nothing of this step stays, so neither does its hint
+                between = [e for e in between if not is_hint(e)]
             session.cut(
                 view[first].id, [*trimmed, *between, *current_step, *view[end:]], reason="trim"
             )
@@ -279,7 +306,7 @@ def points(view: Sequence[MessageEntry], current: int, limit: int | None) -> str
 def turn_start(view: Sequence[MessageEntry], current: int) -> int:
     """View index of the user message that started the turn containing ``current``."""
     for index in range(current - 1, -1, -1):
-        if isinstance(view[index].message, UserMessage):
+        if isinstance(view[index].message, UserMessage) and not is_hint(view[index]):
             return index
     return -1
 
@@ -291,9 +318,9 @@ async def rewound_step(
     call: ToolCall,
     summary: str,
     *,
-    to: str,
     stop: bool,
     content: str = "",
+    reasoning: str | None = None,
     log: Sequence[Entry] = (),
 ) -> list[Message | MessageEntry]:
     """What replaces ``removed`` (and the rewinding step itself).
@@ -304,9 +331,14 @@ async def rewound_step(
     stand-ins, e.g. one python call holding all the code that ran.
 
     A rewind that ends the turn becomes a plain reply holding the summary, as if
-    the agent had answered that way straight off. One that carries on keeps a
-    short ``rewind(to=...)`` call; the summary goes in its result, not twice.
+    the agent had answered that way straight off. One that carries on stays as
+    the model made it: its call (summary included) and its thinking
+    (``kept_thinking``), after the hint that prompted it, if one did. Without
+    them the model takes the rewind for something done to it, not by it.
     """
+    hint = removed[-1] if removed and is_hint(removed[-1]) and not stop else None
+    if hint is not None:
+        removed = removed[:-1]
     notes: list[str] = []
     stand_ins: list[Message | MessageEntry] = []
     for tool in tools:
@@ -333,23 +365,19 @@ async def rewound_step(
         engine_line = "\n".join([f"[Rewind. {size}.]", *notes])
         reply = AssistantMessage(content=f"{summary}\n\n{engine_line}")
         return [*stand_ins, MessageEntry(id=step.id, message=reply, tags=(SUMMARY_TAG, *tags))]
-    short_call = ToolCall(id=call.id, name=call.name, arguments=json.dumps({"to": to}))
     kept_step = MessageEntry(
         id=step.id,
-        message=AssistantMessage(content=content, tool_calls=(short_call,)),
+        message=AssistantMessage(
+            content=content, reasoning=kept_thinking(reasoning), tool_calls=(call,)
+        ),
         tags=step.tags,
     )
-    lines = [
-        f"You rewound: {size}. Not a message from the user; the summary is yours.",
-        f"Summary: {summary}",
-        *notes,
-        TRUST_LINE,
-    ]
+    lines = [f"Rewound: {size}.", *notes, TRUST_LINE]
     note_message = ToolMessage(
         tool_call_id=call.id, name=call.name, content=text_parts("\n".join(lines))
     )
     note_entry = MessageEntry(id=new_id(), message=note_message, tags=("synthetic", *tags))
-    return [*stand_ins, kept_step, note_entry]
+    return [*stand_ins, *([hint] if hint else []), kept_step, note_entry]
 
 
 def listed_calls(tools: ToolSet, removed: Sequence[MessageEntry]) -> str:
@@ -395,15 +423,20 @@ def _count_tag(log: Sequence[Entry], tag: str) -> int:
 def resolve_target(to: str, view: Sequence[MessageEntry], current: int) -> int | str:
     """View index of the first entry to remove, or an error message."""
     if to == "drop_work":
-        users = [i for i in range(current) if isinstance(view[i].message, UserMessage)]
+        users = [
+            i
+            for i in range(current)
+            if isinstance(view[i].message, UserMessage) and not is_hint(view[i])
+        ]
         if not users or users[-1] + 1 >= current:
             return "drop_work: there is no work since the user's last message to remove."
         return users[-1] + 1
     if to == "drop_last":
-        previous = previous_step(view, current)
+        before = before_hints(view, current)
+        previous = previous_step(view, before)
         if previous is None or not previous.results:
             return "drop_last: there is no tool step right before this one."
-        return current - len(previous.entries)
+        return before - len(previous.entries)
     if to == "all":
         return "to='all' is not supported; use 'drop_work', or rewind_points() to list points."
     matches = [i for i in range(current) if view[i].id == to]
@@ -433,7 +466,7 @@ def menu(
     rows: list[str] = []
     for index in range(first, current):
         entry = view[index]
-        if not isinstance(entry.message, UserMessage | AssistantMessage):
+        if not isinstance(entry.message, UserMessage | AssistantMessage) or is_hint(entry):
             continue
         end = step_end(view, index)
         if end >= current:

@@ -6,7 +6,7 @@ from typing import Any
 
 from helpers import call, make_engine, says, shape, tool_text
 
-from rewind.messages import AssistantMessage, ToolMessage
+from rewind.messages import AssistantMessage, ToolMessage, UserMessage, joined_text
 
 
 def run[T](coro: Coroutine[Any, Any, T]) -> T:
@@ -189,9 +189,10 @@ def test_rewind_must_be_alone(tmp_path: Path) -> None:
 
 def test_large_output_gets_trim_hint(tmp_path: Path) -> None:
     big = says(call("bash", command=f"yes {'x' * 99} | head -n 60"))  # ~6000 chars
-    engine, _ = make_engine(tmp_path, [big, says(text="ok")])
+    engine, provider = make_engine(tmp_path, [big, says(text="ok")])
     run(engine.run("x"))
-    assert "trim_last" in tool_text(engine.session.messages()[2])
+    hint = provider.requests[1].messages[-1]
+    assert isinstance(hint, UserMessage) and "trim_last" in joined_text(hint.content)
 
 
 def test_failed_call_stays_if_another_tool_runs_before_the_retry(tmp_path: Path) -> None:

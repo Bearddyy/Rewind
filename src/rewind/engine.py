@@ -64,19 +64,23 @@ from rewind.tools.base import (
 INVALID_TAG = "invalid"
 TRANSIENT_TAG = "transient"
 TRIM_HINT = (
-    "\n[rewind] Long output. Once you have what you need from it, keep just that: "
+    "That output was ~{size} tokens. Perhaps trim it once you have what you need: "
     'rewind(to="trim_last", summary="<what you need, e.g. 47 passed; test_parse fails: '
-    'KeyError id at parser.py:88>") with your next call.'
+    'KeyError id at parser.py:88>").'
 )
 DETOUR_HINT = (
-    "\n[rewind] That worked; it failed earlier. Getting here took ~{size} tokens since {point}. "
-    'If that was a detour, keep just the outcome: rewind(to="{point}", summary="<what works '
-    'now and how, e.g. the exact command>") with your next call.'
+    "That worked after failing earlier; getting here took ~{size} tokens since {point}. "
+    'Perhaps rewind and summarise: rewind(to="{point}", summary="<what works now and how, '
+    'e.g. the exact command>").'
 )
 WORK_HINT = (
-    "\n[rewind] ~{size} tokens of work since the user's message or your last rewind. If some "
-    "of it is done and fits in a line, call rewind() past it."
+    "~{size} tokens of work since {point}. Perhaps rewind and summarise what you have: "
+    'rewind(to="{point}", summary="<what is done and how, what you found, what is left>").'
 )
+INSTRUCTION_LINE = "\nLast user instruction: {text}"
+INSTRUCTION_HEAD = 200
+INSTRUCTION_TAIL = 100
+"""A hint repeats the user's latest instruction, its middle cut if it is longer than these."""
 NUDGE = "\n[rewind] {context} context ({size} this turn). Consider rewinding."
 REVIEW_TOOLS = frozenset({"memory", "skill_view", "skill_manage"})
 """What the background review may call (the others stay in its schema, for the cache)."""
@@ -227,6 +231,8 @@ class _HintState:
     """The step whose call failed first, while a detour is open."""
     failed: set[str] = field(default_factory=set[str])
     """Signatures of the calls that failed in the open detour."""
+    pending: str = ""
+    """The current step's hint, sent as a message once all its results are in."""
 
 
 class _StepContext:
@@ -934,9 +940,8 @@ class Engine:
         assert isinstance(message, AssistantMessage)
         to, summary = args.to.strip(), args.summary.strip()
         # Kept in history as a plain rewind, like one made mid-turn.
-        call = ToolCall(
-            id=message.tool_calls[0].id, name="rewind", arguments=json.dumps({"to": to})
-        )
+        arguments = json.dumps({"to": to, "summary": summary})
+        call = ToolCall(id=message.tool_calls[0].id, name="rewind", arguments=arguments)
         view = self.session.view
         reply_index = self.session.index(reply_id)
         turn_end = reply_index + 1  # the question sits here
@@ -954,7 +959,7 @@ class Engine:
             if not gone:
                 return "declined"  # nothing to remove
             replacement = await rewind_tool.rewound_step(
-                self.tools, gone, answer, call, summary, to=to, stop=False, log=log
+                self.tools, gone, answer, call, summary, stop=False, log=log
             )
             kept = message.model_copy(update={"reasoning": None})
             replacement.append(MessageEntry(id=reply.id, message=kept, tags=reply.tags))
@@ -962,7 +967,7 @@ class Engine:
         else:
             removed = list(view[cut:turn_end])
             replacement = await rewind_tool.rewound_step(
-                self.tools, removed, answer, call, summary, to=to, stop=True, log=log
+                self.tools, removed, answer, call, summary, stop=True, log=log
             )
         if rewind_tool.saving(removed, replacement) < rewind_tool.MIN_SAVING:
             return "skipped"
@@ -1015,6 +1020,7 @@ class Engine:
         actions: list[StepAction] = []
         logged: set[str] = set()
         work_before = self._work_since_rewind(before=entry.id)
+        self._hints.pending = ""
         try:
             done: list[tuple[int, _Prepared, ToolResult]] = []
             start = 0
@@ -1053,6 +1059,7 @@ class Engine:
                     )
             raise
 
+        self._give_hint()
         for action in actions:
             await action()
         if actions:
@@ -1109,7 +1116,7 @@ class Engine:
         work_before: int,
         step_id: str,
     ) -> tuple[ContentPart, ...]:
-        """Add at most one rewind hint to a tool result (ported from rewind-pi).
+        """Note the rewind hint this result earns, if any (ported from rewind-pi).
 
         Hints come when acting on them pays, not at every chance, so they aren't
         learned to be ignored:
@@ -1119,11 +1126,11 @@ class Engine:
           the point before the failure and the size, if it's worth a rewind;
         - trim: large command output (``trim_hint_tools``), not file reads;
         - work: on the step's last result, each time the work since the user's
-          message or the last rewind passes another ``work_hint_tokens`` (or,
-          with ``rewind_nudge``, a size line every step).
+          message or the last rewind passes another ``work_hint_tokens``.
 
-        At most ``hint_cap`` unheeded hints per user message; each one doubles
-        the thresholds, and a rewind by the model resets both.
+        The step's first hint goes out after its results, as a message of its own
+        (``_give_hint``). Returns the result's content: unchanged, except that
+        ``rewind_nudge`` adds a size line to the step's last result.
         """
         config = self.config
         if self.tools.get("rewind") is None or item.error:
@@ -1138,10 +1145,13 @@ class Engine:
             if hints.detour_start is None or hints.detour_start not in self.session:
                 hints.detour_start, hints.failed = step_id, set()
             hints.failed |= signature
+        size = estimate_tokens(
+            ToolMessage(tool_call_id=item.call.id, name=item.call.name, content=result.content)
+        )
         hint = ""
         text = joined_text(result.content)
         if not result.is_error and hints.detour_start is not None and signature & hints.failed:
-            hint = self._detour_hint(hints.detour_start, item, result)
+            hint = self._detour_hint(hints.detour_start, size)
             hints.detour_start, hints.failed = None, set()
         if (
             not hint
@@ -1152,37 +1162,80 @@ class Engine:
                 or text.count("\n") >= config.trim_hint_lines * hints.scale
             )
         ):
-            hint = TRIM_HINT
+            hint = TRIM_HINT.format(size=_human(size))
         if not hint and last:
-            work = self._work_since_rewind() + estimate_tokens(
-                ToolMessage(tool_call_id=item.call.id, name=item.call.name, content=result.content)
-            )
-            threshold = config.work_hint_tokens * hints.scale
+            start = self._work_start()
+            work = self._work_since_rewind() + size
             if config.rewind_nudge:  # a size line every step: not capped or counted
                 nudge = NUDGE.format(context=_human(self._context_size()), size=_human(work))
                 return (*result.content, TextPart(text=nudge))
+            threshold = config.work_hint_tokens * hints.scale
             if threshold > 0 and work // threshold > work_before // threshold:
-                hint = WORK_HINT.format(size=_human(work))
-        if not hint or hints.given >= config.hint_cap:
-            return result.content
+                point = self.session.view[start - 1].id if start > 0 else "drop_work"
+                hint = WORK_HINT.format(size=_human(work), point=point)
+        if hint and not hints.pending:
+            hints.pending = hint
+        return result.content
+
+    def _give_hint(self) -> None:
+        """Send the step's hint, if it has one and the cap allows: a ``[Rewind.]`` message
+        after the results, repeating the user's instruction (a user-role message must not
+        read as the latest request). Taken: it stays before the rewind it prompted. Not
+        taken: ``_drop_transient`` removes it."""
+        hints = self._hints
+        hint, hints.pending = hints.pending, ""
+        if not hint or hints.given >= self.config.hint_cap:
+            return
         hints.given += 1
         hints.scale *= 2
-        return (*result.content, TextPart(text=hint))
+        text = f"{rewind_tool.HINT_PREFIX} {hint}"
+        if instruction := self._last_instruction():
+            text += INSTRUCTION_LINE.format(text=instruction)
+        self.session.append(UserMessage.of(text), tags=(rewind_tool.HINT_TAG,))
 
-    def _detour_hint(self, start_id: str, item: _Prepared, result: ToolResult) -> str:
-        """The detour hint from the failed step ``start_id`` to now, or "" if not worth it."""
+    def _last_instruction(self) -> str:
+        """The user's latest message, its middle cut if long; "" if there is none."""
+        engine_tags = {rewind_tool.HINT_TAG, REFLECTION_TAG, NOTE_TAG}
+        for entry in reversed(self.session.view):
+            if isinstance(entry.message, UserMessage) and not engine_tags & set(entry.tags):
+                text = " ".join(joined_text(entry.message.content).split())
+                if len(text) > INSTRUCTION_HEAD + INSTRUCTION_TAIL:
+                    text = f"{text[:INSTRUCTION_HEAD]} ... {text[-INSTRUCTION_TAIL:]}"
+                return text
+        return ""
+
+    def _detour_hint(self, start_id: str, size: int) -> str:
+        """The detour hint from the failed step ``start_id`` to now (``size``: the tokens of
+        the result that ends it), or "" if not worth it."""
         if start_id not in self.session:
             return ""  # rewound or cleaned away meanwhile
         view = self.session.view
         start = self.session.index(start_id)
         if start == 0:
             return ""
-        size = sum(estimate_tokens(e.message) for e in view[start:]) + estimate_tokens(
-            ToolMessage(tool_call_id=item.call.id, name=item.call.name, content=result.content)
-        )
+        size += sum(estimate_tokens(e.message) for e in view[start:])
         if size < self.config.detour_hint_tokens * self._hints.scale:
             return ""
         return DETOUR_HINT.format(size=_human(size), point=view[start - 1].id)
+
+    def _work_start(self, end: int | None = None) -> int:
+        """View index just after the user's latest message or the latest rewind (before
+        ``end``): where the work being counted starts."""
+        view = self.session.view
+        for index in range((len(view) if end is None else end) - 1, -1, -1):
+            entry = view[index]
+            message = entry.message
+            rewound = rewind_tool.SUMMARY_TAG in entry.tags or (
+                isinstance(message, ToolMessage)
+                and message.name == "rewind"
+                and "synthetic" in entry.tags
+            )
+            user = isinstance(message, UserMessage) and not (
+                REFLECTION_TAG in entry.tags or rewind_tool.is_hint(entry)
+            )
+            if user or rewound:
+                return index + 1
+        return 0
 
     def _work_since_rewind(self, before: str | None = None) -> int:
         """Estimated tokens after the user's latest message or the latest rewind.
@@ -1191,19 +1244,7 @@ class Engine:
         """
         view = self.session.view
         end = self.session.index(before) if before is not None else len(view)
-        start = 0
-        for index in range(end - 1, -1, -1):
-            entry = view[index]
-            message = entry.message
-            rewound = rewind_tool.SUMMARY_TAG in entry.tags or (
-                isinstance(message, ToolMessage)
-                and message.name == "rewind"
-                and "synthetic" in entry.tags
-            )
-            if (isinstance(message, UserMessage) and REFLECTION_TAG not in entry.tags) or rewound:
-                start = index + 1
-                break
-        return sum(estimate_tokens(e.message) for e in view[start:end])
+        return sum(estimate_tokens(e.message) for e in view[self._work_start(end) : end])
 
     def context_tokens(self) -> int:
         """Roughly how big the context is now (for a status bar)."""
@@ -1222,19 +1263,24 @@ class Engine:
         )
 
     def _drop_transient(self, entry: MessageEntry) -> None:
-        """Remove the step before ``entry`` if its results were all transient (a rewind
-        not worth making) and ``entry`` moves on: as if the step never happened. Kept
-        while the model is still rewinding, so it sees why the last one wasn't made."""
+        """Remove what ``entry`` moves on from as if it never happened: steps whose results
+        were all transient (a rewind not worth making) and a hint not taken. Kept while
+        the model is still rewinding, so it sees why the last one wasn't made."""
         message = entry.message
         assert isinstance(message, AssistantMessage)
         if any(call.name in rewind_tool.REWIND_TOOLS for call in message.tool_calls):
             return
         view = self.session.view
         index = position = self.session.index(entry.id)
-        while (step := previous_step(view, position)) is not None and (
-            step.results and all(TRANSIENT_TAG in r.tags for r in step.results)
-        ):
-            position -= len(step.entries)
+        while True:
+            if position > 0 and rewind_tool.is_hint(view[position - 1]):
+                position -= 1
+            elif (step := previous_step(view, position)) is not None and (
+                step.results and all(TRANSIENT_TAG in r.tags for r in step.results)
+            ):
+                position -= len(step.entries)
+            else:
+                break
         if position < index:
             self.session.cut(view[position].id, list(view[index:]), reason="transient")
 
@@ -1303,6 +1349,11 @@ class Engine:
         replacement = episodes.collapse(episode)
         if replacement is None:
             return
+        if tail:  # a hint right before the step that ends the episode stays with it
+            view = self.session.view
+            end = self.session.index(tail[0].id)
+            first = max(rewind_tool.before_hints(view, end), self.session.index(episode.start_id))
+            tail = [*view[first:end], *tail]
         self.session.cut(episode.start_id, [*replacement, *tail], reason="edit-episode")
 
 
