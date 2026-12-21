@@ -679,22 +679,55 @@ function withActions(node, entry) {
     el(
       "div",
       { class: "msg-actions" },
+      m.role === "user" || m.content.trim() ? act("⧉", "Copy", () => copyText(m.role === "user" ? textOf(m.content) : m.content)) : null,
       canEdit ? act("✎", "Edit", () => startEdit(entry)) : null,
       act("×", m.tool_calls?.length ? "Delete (with its tool calls)" : "Delete", () => deleteEntry(entry), " danger")
     )
   );
   if (coarse) {
+    const open = () => {
+      for (const other of document.querySelectorAll(".msg.actions-open")) other.classList.remove("actions-open");
+      node.classList.add("actions-open");
+      navigator.vibrate?.(15);
+    };
+    // Android fires contextmenu on a long press; taking it stops the text selection.
+    // Links and images keep the browser's own menu.
+    node.addEventListener("contextmenu", (event) => {
+      if (event.target.closest("a, img, textarea")) return;
+      event.preventDefault();
+      open();
+    });
+    // iOS fires no contextmenu on a long press: a timer, off if the finger lifts or moves.
     let timer = 0;
-    node.addEventListener("touchstart", () => {
-      timer = setTimeout(() => {
-        for (const other of document.querySelectorAll(".msg.actions-open")) other.classList.remove("actions-open");
-        node.classList.add("actions-open");
-        navigator.vibrate?.(15);
-      }, 500);
+    let start = null;
+    node.addEventListener("touchstart", (event) => {
+      if (event.target.closest("a, img, textarea, .msg-actions")) return;
+      start = event.touches[0];
+      timer = setTimeout(open, 550);
     }, { passive: true });
-    for (const name of ["touchend", "touchmove", "touchcancel"]) node.addEventListener(name, () => clearTimeout(timer), { passive: true });
+    node.addEventListener("touchmove", (event) => {
+      const t = event.touches[0];
+      if (start && Math.hypot(t.clientX - start.clientX, t.clientY - start.clientY) > 10) clearTimeout(timer);
+    }, { passive: true });
+    for (const name of ["touchend", "touchcancel"]) node.addEventListener(name, () => clearTimeout(timer), { passive: true });
   }
   return node;
+}
+
+// The clipboard API needs https (or localhost); over plain http on the tailnet, the old way.
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const area = el("textarea", { style: "position: fixed; opacity: 0" });
+    area.value = text;
+    document.body.append(area);
+    area.select();
+    document.execCommand("copy");
+    area.remove();
+  }
+  for (const node of document.querySelectorAll(".msg.actions-open")) node.classList.remove("actions-open");
+  toast("copied");
 }
 
 function startEdit(entry) {
