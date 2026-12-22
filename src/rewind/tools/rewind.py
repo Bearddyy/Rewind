@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from pydantic import Field
 
@@ -104,10 +104,17 @@ def kept_thinking(reasoning: str | None) -> str | None:
     return f"{reasoning[:THINKING_HEAD]} ... {reasoning[-THINKING_TAIL:]}"
 
 
-def _skipped(freed: int, removed: Sequence[MessageEntry]) -> ToolResult:
-    """The result of a rewind not worth making (see ``MIN_SAVING``)."""
+def _same(estimate: int) -> int:
+    return estimate
+
+
+def _skipped(
+    freed: int, removed: Sequence[MessageEntry], tokens: Callable[[int], int] = _same
+) -> ToolResult:
+    """The result of a rewind not worth making (see ``MIN_SAVING``); ``tokens`` turns
+    estimates into the real tokens shown (``Session.tokens``)."""
     added = sum(estimate_tokens(e.message) for e in removed) - freed
-    text = SKIPPED.format(freed=freed + added, added=added)
+    text = SKIPPED.format(freed=tokens(freed + added), added=tokens(added))
     return ToolResult(text_parts(text), transient=True)
 
 
@@ -141,7 +148,8 @@ class Rewind(Tool[RewindParams]):
         view = ctx.session.view
         current = ctx.session.index(ctx.step.id)
         if to in ("list", "list_all"):
-            return ToolResult.text(points(view, current, None if to == "list_all" else MENU_LIMIT))
+            limit = None if to == "list_all" else MENU_LIMIT
+            return ToolResult.text(points(view, current, limit, ctx.session.tokens))
         summary = summary.strip()
         if not summary:
             return ToolResult.error("summary is required (it is your memory of what is removed)")
@@ -168,10 +176,11 @@ class Rewind(Tool[RewindParams]):
             content=ctx.step_message.content,
             reasoning=ctx.step_message.reasoning,
             log=ctx.session.entries,
+            tokens=ctx.session.tokens,
         )
         # Against not rewinding at all (a skipped rewind's own step is dropped too):
         if (freed := saving(removed, replacement)) < MIN_SAVING:
-            return _skipped(freed, removed)
+            return _skipped(freed, removed, ctx.session.tokens)
 
         async def apply() -> None:
             ctx.session.cut(removed[0].id, replacement, reason=f"rewind:{to}")
@@ -205,8 +214,8 @@ class Rewind(Tool[RewindParams]):
         ]
         placeholders = [ToolMessage(tool_call_id="", name="", content=c) for c in stand_ins]
         if (freed := saving(previous.results, placeholders)) < MIN_SAVING:
-            return _skipped(freed, previous.results)
-        size = sum(estimate_tokens(e.message) for e in previous.results)
+            return _skipped(freed, previous.results, ctx.session.tokens)
+        size = ctx.session.tokens(sum(estimate_tokens(e.message) for e in previous.results))
 
         async def apply() -> None:
             session = ctx.session
@@ -263,7 +272,8 @@ class RewindPoints(Tool[RewindPointsParams]):
     async def run(self, args: RewindPointsParams, ctx: ToolContext) -> ToolResult:
         view = ctx.session.view
         current = ctx.session.index(ctx.step.id)
-        return ToolResult.text(points(view, current, None if args.all else MENU_LIMIT))
+        limit = None if args.all else MENU_LIMIT
+        return ToolResult.text(points(view, current, limit, ctx.session.tokens))
 
 
 class RewindTurnParams(ToolParams):
@@ -299,9 +309,14 @@ TURN_HOW = "rewind_turn(to=ID, keep_reply=..., summary=...)"
 """How the end-of-turn check's points list says to use a point."""
 
 
-def points(view: Sequence[MessageEntry], current: int, limit: int | None) -> str:
+def points(
+    view: Sequence[MessageEntry],
+    current: int,
+    limit: int | None,
+    tokens: Callable[[int], int] = _same,
+) -> str:
     """The rewind points list with its footer, as rewind_points() shows it."""
-    listed = menu(view, current, limit)
+    listed = menu(view, current, limit, tokens=tokens)
     if listed.startswith("Rewind points"):
         listed += "\n" + MENU_FOOTER
     return listed
@@ -326,6 +341,7 @@ async def rewound_step(
     content: str = "",
     reasoning: str | None = None,
     log: Sequence[Entry] = (),
+    tokens: Callable[[int], int] = _same,
 ) -> list[Message | MessageEntry]:
     """What replaces ``removed`` (and the rewinding step itself).
 
@@ -350,10 +366,8 @@ async def rewound_step(
         if note:
             notes.append(note)
         stand_ins.extend(await tool.rewind_replacement(removed))
-    size = (
-        f"removed {len(removed)} message(s), ~{sum(estimate_tokens(e.message) for e in removed)} "
-        "tokens"
-    )
+    freed = tokens(sum(estimate_tokens(e.message) for e in removed))
+    size = f"removed {len(removed)} message(s), ~{freed} tokens"
     calls = listed_calls(tools, removed)
     if calls:
         notes.insert(0, f"Calls removed ({CALLS_NOTE}): " + calls)
@@ -470,6 +484,7 @@ def menu(
     *,
     first: int = 0,
     how: str = "rewind(to=ID, summary=...)",
+    tokens: Callable[[int], int] = _same,
 ) -> str:
     rows: list[str] = []
     for index in range(first, current):
@@ -479,7 +494,7 @@ def menu(
         end = step_end(view, index)
         if end >= current:
             continue
-        freed = sum(estimate_tokens(e.message) for e in view[end:current])
+        freed = tokens(sum(estimate_tokens(e.message) for e in view[end:current]))
         rows.append(f"{entry.id} | ~{freed} tokens | {describe(view, index)}")
     if not rows:
         return "No rewind points: there is nothing before this call that could be removed."

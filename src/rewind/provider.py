@@ -91,9 +91,15 @@ class ModelInfo:
     """A description, where the server gives one (llama-swap does)."""
     loaded: bool | None = None
     vision: bool | None = None
+    context: int | None = None
+    """The most prompt tokens it takes, where known (llama-swap knows a loaded model's)."""
+    hosted: bool = False
+    """Run by someone else (Copilot, a remote API), not on this machine or network."""
 
 
-async def list_models(base_url: str, api_key: str | None = None) -> list[ModelInfo]:
+async def list_models(
+    base_url: str, api_key: str | None = None, *, hosted: bool = False
+) -> list[ModelInfo]:
     """The endpoint's ``/models``, with llama-swap's extra fields when present."""
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     async with httpx.AsyncClient(timeout=10) as client:
@@ -119,9 +125,21 @@ async def list_models(base_url: str, api_key: str | None = None) -> list[ModelIn
                 name=name if isinstance(name, str) else "",
                 loaded=state == "loaded" if isinstance(state, str) else None,
                 vision=vision if isinstance(vision, bool) else None,
+                context=_context_length(item),
+                hosted=hosted,
             )
         )
     return sorted(models, key=lambda m: m.id)
+
+
+def _context_length(item: Mapping[str, Any]) -> int | None:
+    """The context a ``/models`` entry gives: llama-swap's for a loaded model, or the
+    ``context_length`` some servers report. llama.cpp's ``n_ctx_train`` is not it."""
+    meta = item.get("meta")
+    candidates = [item.get("context_length"), item.get("context_window")]
+    if isinstance(meta, dict):
+        candidates.append(cast(dict[str, Any], meta).get("n_ctx"))
+    return next((c for c in candidates if isinstance(c, int) and c > 0), None)
 
 
 class OpenAICompatible:

@@ -12,6 +12,7 @@ const state = {
   items: [], // the context, with what rewinds removed folded in place
   saved: 0, // estimated tokens rewinds have taken out of the context
   context: 0, // roughly how big the context is now
+  unsent: 0, // prompt tokens never sent: each request since a cut, what it removed
   freshFold: null, // id of the fold the latest live rewind made (it glitches)
   openFolds: new Set(),
   running: false,
@@ -215,16 +216,37 @@ function renderHeader() {
   renderSettings();
 }
 
+// How full the context is, a pie that fills like VS Code's (empty below 1/8).
+const PIE = ["○", "◔", "◑", "◕", "●"];
+
+function short(n) {
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  return n >= 10000 ? `${Math.round(n / 1000)}k` : tokens(n); // fits a phone header
+}
+
 function renderSaved() {
   const saved = $("#saved");
   saved.hidden = !state.current;
-  const short = (n) => (n >= 10000 ? `${Math.round(n / 1000)}k` : tokens(n)); // fits a phone header
-  const text = `${short(state.context)} ctx · ⟲ ${short(Math.max(0, state.saved))} saved`;
+  const model = state.models.find((m) => m.id === settings().model);
+  const limit = model?.context;
+  const full = limit ? Math.min(1, state.context / limit) : null;
+  const pie = full === null ? "" : `${PIE[Math.min(4, Math.round(full * 4))]} `;
+  // Local: the context is your VRAM, so what rewinds took out of it. Hosted: input is
+  // what costs, and each request since a cut would have resent what it removed.
+  const kept = model?.hosted
+    ? `${short(Math.max(0, state.unsent))} unsent`
+    : `${short(Math.max(0, state.saved))} saved`;
+  const text = `${pie}${short(state.context)} ctx · ⟲ ${kept}`;
   saved.textContent = text;
   saved.dataset.text = text;
-  saved.title =
-    "ctx: how big the context is now (the last request's prompt tokens plus an estimate since). " +
-    "saved: estimated tokens rewinds have taken out, net of their summaries.";
+  saved.classList.toggle("full", full !== null && full >= 0.9);
+  saved.title = [
+    "ctx: how big the context is now (the last request's prompt tokens plus an estimate since)" +
+      (limit ? `, ${Math.round(full * 100)}% of the model's ${short(limit)}.` : "."),
+    `saved: tokens rewinds have taken out of the context, net of their summaries (${short(Math.max(0, state.saved))}).`,
+    `unsent: prompt tokens not sent because of them, over every request since (${short(Math.max(0, state.unsent))}).`,
+    "Estimates are scaled to the model's real token counts as they come in.",
+  ].join("\n");
 }
 
 // Per-chat settings: model, thinking, memory and skills. Without a chat open,
@@ -405,6 +427,7 @@ async function loadModels() {
     state.modelsError = error.message;
   }
   renderSettings();
+  renderSaved();
 }
 
 function togglePopover(id, button, open) {
@@ -985,6 +1008,7 @@ function openSession(id) {
   state.editing = null;
   state.items = [];
   state.saved = 0;
+  state.unsent = 0;
   state.context = 0;
   state.freshFold = null;
   state.openFolds = new Set();
@@ -1029,6 +1053,7 @@ function handle(event) {
       state.live = null;
       state.items = event.items;
       state.saved = event.saved;
+      state.unsent = event.unsent || 0;
       state.context = event.context || 0;
       state.reflecting = event.reflecting;
       state.reviewing = event.reviewing;
@@ -1045,6 +1070,7 @@ function handle(event) {
       if (event.entry.message.role === "assistant") state.live = null;
       state.items.push(event.entry);
       state.context = event.context ?? state.context;
+      state.unsent = event.unsent ?? state.unsent;
       if (event.entry.message.role === "tool") state.activeTool = null;
       renderTranscript();
       renderStatus();
@@ -1053,6 +1079,7 @@ function handle(event) {
     case "cut": {
       state.items = applyCut(state.items, event);
       state.saved = event.saved;
+      state.unsent = event.unsent ?? state.unsent;
       state.context = event.context ?? state.context;
       if (event.fold) {
         state.freshFold = event.fold.id; // an undone question folds nothing and changes nothing
@@ -1106,6 +1133,8 @@ function handle(event) {
       }
       if (event.type === "turn") {
         if (!event.running) state.live = null;
+        // llama-swap gives a model's context only once it's loaded: ask again after a turn
+        if (!event.running && !state.models.find((m) => m.id === settings().model)?.context) loadModels();
         state.running = event.running;
         state.error = event.error;
         state.activeTool = null;
@@ -1376,6 +1405,7 @@ paintDither();
 setInterval(paintDither, 2500);
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 
+loadModels(); // limits for the context pie, and whether each model is hosted
 loadSessions().then(() => {
   const id = location.hash.slice(1);
   if (id && state.sessions.some((s) => s.id === id)) openSession(id);

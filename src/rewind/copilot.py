@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
-from rewind.config import ModelProfile
+from rewind.config import ModelProfile, is_local
 
 if TYPE_CHECKING:
     from rewind.provider import ModelInfo
@@ -161,6 +161,8 @@ class CopilotModel:
     vision: bool
     reasoning_efforts: tuple[str, ...]
     max_output_tokens: int | None = None
+    max_prompt_tokens: int | None = None
+    """The largest prompt Copilot takes for it (less than its context window)."""
 
     @property
     def chat(self) -> bool:
@@ -198,7 +200,8 @@ async def list_models_raw(token: str) -> list[CopilotModel]:
             continue
         caps = _dict(model.get("capabilities"))
         supports = _dict(caps.get("supports"))
-        output = _dict(caps.get("limits")).get("max_output_tokens")
+        limits = _dict(caps.get("limits"))
+        output, prompt = limits.get("max_output_tokens"), limits.get("max_prompt_tokens")
         efforts = supports.get("reasoning_effort")
         endpoints = model.get("supported_endpoints")
         models.append(
@@ -213,6 +216,7 @@ async def list_models_raw(token: str) -> list[CopilotModel]:
                 if isinstance(efforts, list)
                 else (),
                 max_output_tokens=output if isinstance(output, int) and output > 0 else None,
+                max_prompt_tokens=prompt if isinstance(prompt, int) and prompt > 0 else None,
             )
         )
     return sorted(models, key=lambda m: m.id)
@@ -251,7 +255,7 @@ async def available_models(main: ModelProfile, data_dir: Path) -> tuple[list[Mod
     models: list[ModelInfo] = []
     errors: list[str] = []
     try:
-        models += await list_models(main.base_url, main.api_key)
+        models += await list_models(main.base_url, main.api_key, hosted=not is_local(main.base_url))
     except Exception as exc:
         errors.append(f"{type(exc).__name__}: {exc}")
     token = load_token(data_dir)
@@ -260,7 +264,16 @@ async def available_models(main: ModelProfile, data_dir: Path) -> tuple[list[Mod
             for m in await list_models_raw(token):
                 if m.api is not None:
                     name = f"GitHub Copilot · {m.name}" if m.name else "GitHub Copilot"
-                    models.append(ModelInfo(PREFIX + m.id, name, None, m.vision))
+                    models.append(
+                        ModelInfo(
+                            PREFIX + m.id,
+                            name,
+                            None,
+                            m.vision,
+                            context=m.max_prompt_tokens,
+                            hosted=True,
+                        )
+                    )
         except Exception as exc:
             errors.append(f"Copilot: {exc}")
     return models, errors

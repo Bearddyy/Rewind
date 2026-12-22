@@ -2,14 +2,32 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 DEFAULT_BASE_URL = "http://localhost:8080/v1"
 DEFAULT_MODEL = "general-nemochonk-nano"
+TAILNET = ipaddress.ip_network("100.64.0.0/10")
+"""Tailscale's addresses (carrier-grade NAT space): machines of your own."""
+
+
+def is_local(base_url: str) -> bool:
+    """Whether an endpoint runs on this machine or your own network (a LAN or tailnet
+    address, or a bare or ``.local``/``.ts.net`` name), so its context is your memory."""
+    host = (urlsplit(base_url).hostname or "").lower()
+    if not host:
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host == "localhost" or "." not in host or host.endswith((".local", ".ts.net"))
+    return address.is_private or address.is_loopback or address.is_link_local or address in TAILNET
+
 
 type Thinking = Literal["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"]
 """Sent as ``reasoning_effort``; auto sends nothing (the server's default)."""

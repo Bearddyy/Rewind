@@ -152,6 +152,7 @@ class Chat:
             "info": self.info.model_dump(),
             "items": self.timeline.to_json(),
             "saved": self.timeline.saved,
+            "unsent": self.timeline.unsent,
             "context": self.engine.context_tokens(),
             "running": self.running,
             "reflecting": self.engine.reflecting,
@@ -172,6 +173,7 @@ class Chat:
                         "type": "entry",
                         "entry": entry.model_dump(mode="json"),
                         "context": self.engine.context_tokens(),
+                        "unsent": self.timeline.unsent,
                     }
                 )
             case CutEntry():
@@ -183,6 +185,7 @@ class Chat:
                         "fold": fold.to_json() if fold else None,
                         "replacement": [e.model_dump(mode="json") for e in entry.replacement],
                         "saved": self.timeline.saved,
+                        "unsent": self.timeline.unsent,
                         "context": self.engine.context_tokens(),
                     }
                 )

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from rewind.messages import estimate_tokens
-from rewind.session import CutEntry, Entry, MessageEntry, Session
+from rewind.session import CutEntry, Entry, MessageEntry, Session, TokenRatio
 
 REFLECTION_TAG = "reflection"
 
@@ -26,7 +26,8 @@ class Fold:
     id: str
     reason: str
     saved: int
-    """Estimated tokens the cut took out of the context (removed minus replacement)."""
+    """Tokens the cut took out of the context (removed minus replacement), estimated and
+    calibrated to the model's real counts (:class:`~rewind.session.TokenRatio`)."""
     messages: int
     """Context messages removed (the engine's own question and answer not counted)."""
     items: list[Item] = field(default_factory=list["Item"])
@@ -64,6 +65,11 @@ class Timeline:
     def __init__(self) -> None:
         self.items: list[Item] = []
         self.saved = 0
+        """Tokens the context is smaller by, for every cut so far."""
+        self.unsent = 0
+        """Prompt tokens never sent: each request since a cut would have carried what it
+        removed, so every request adds :attr:`saved` as it stood then."""
+        self._tokens = TokenRatio()
 
     @classmethod
     def of(cls, session: Session) -> Timeline:
@@ -74,8 +80,11 @@ class Timeline:
 
     def apply(self, entry: Entry) -> Fold | None:
         """Add one log entry; for a cut, return the fold it made (if any)."""
+        self._tokens.feed(entry)
         if isinstance(entry, MessageEntry):
             self.items.append(entry)
+            if entry.usage is not None and entry.usage.prompt_tokens:
+                self.unsent += max(0, self.saved)  # this reply's request went out without it
             return None
         return self._cut(entry)
 
@@ -98,7 +107,7 @@ class Timeline:
             if isinstance(item, Fold) or kept.get(item.id) != item  # unchanged entries stay
         ]
         before = sum(_counted(i) for i in tail if isinstance(i, MessageEntry))
-        saved = before - sum(estimate_tokens(e.message) for e in cut.replacement)
+        saved = self._tokens(before - sum(estimate_tokens(e.message) for e in cut.replacement))
         fold = None
         if removed:
             count = sum(

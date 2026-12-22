@@ -848,7 +848,13 @@ class Engine:
         turn = view[start + 1 : end + 1]  # everything after the user's message, reply included
         if sum(self._reflect_size(e.message) for e in turn) < self.config.reflect_min_tokens:
             return
-        points = rewind_tool.menu(view, end + 1, rewind_tool.MENU_LIMIT, how=rewind_tool.TURN_HOW)
+        points = rewind_tool.menu(
+            view,
+            end + 1,
+            rewind_tool.MENU_LIMIT,
+            how=rewind_tool.TURN_HOW,
+            tokens=self.session.tokens,
+        )
         question = session.append(
             UserMessage.of(prompts.REFLECT.format(points=points)), tags=(REFLECTION_TAG,)
         )
@@ -1031,7 +1037,14 @@ class Engine:
             if not gone:
                 return "declined"  # nothing to remove
             replacement = await rewind_tool.rewound_step(
-                self.tools, gone, answer, call, summary, stop=False, log=log
+                self.tools,
+                gone,
+                answer,
+                call,
+                summary,
+                stop=False,
+                log=log,
+                tokens=self.session.tokens,
             )
             kept = message.model_copy(update={"reasoning": None})
             replacement.append(MessageEntry(id=reply.id, message=kept, tags=reply.tags))
@@ -1039,7 +1052,14 @@ class Engine:
         else:
             removed = list(view[cut:turn_end])
             replacement = await rewind_tool.rewound_step(
-                self.tools, removed, answer, call, summary, stop=True, log=log
+                self.tools,
+                removed,
+                answer,
+                call,
+                summary,
+                stop=True,
+                log=log,
+                tokens=self.session.tokens,
             )
         if rewind_tool.saving(removed, replacement) < rewind_tool.MIN_SAVING:
             return "skipped"
@@ -1219,6 +1239,7 @@ class Engine:
         if self.tools.get("rewind") is None or item.error:
             return result.content
         hints = self._hints
+        tokens = self.session.tokens  # sizes as shown; thresholds compare estimates
         if item.call.name in rewind_tool.REWIND_TOOLS:
             if item.call.name != "rewind_points" and not (result.is_error or result.transient):
                 self._hints = _HintState()  # it rewound: hints are working, start afresh
@@ -1241,20 +1262,20 @@ class Engine:
             and item.call.name in config.trim_hint_tools
             and size >= config.trim_hint_tokens * hints.scale
         ):
-            hint = TRIM_HINT.format(size=_human(size))
+            hint = TRIM_HINT.format(size=_human(tokens(size)))
         if not hint and last:
             start = self._work_start()
             work = self._work_since_rewind() + size
             if config.rewind_nudge:  # a size line every step: not capped or counted
                 if not hints.pending:
-                    context = _human(self._context_size() + size)
-                    hints.pending = NUDGE.format(context=context, size=_human(work))
+                    context = _human(self._context_size() + tokens(size))
+                    hints.pending = NUDGE.format(context=context, size=_human(tokens(work)))
                     hints.pending_capped = False
                 return result.content
             threshold = config.work_hint_tokens * hints.scale
             if threshold > 0 and work // threshold > work_before // threshold:
                 point = self.session.view[start - 1].id if start > 0 else "drop_work"
-                hint = WORK_HINT.format(size=_human(work), point=point)
+                hint = WORK_HINT.format(size=_human(tokens(work)), point=point)
         if hint and not hints.pending:
             hints.pending, hints.pending_capped = hint, True
         return result.content
@@ -1301,7 +1322,7 @@ class Engine:
         size += sum(estimate_tokens(e.message) for e in view[start:])
         if size < self.config.detour_hint_tokens * self._hints.scale:
             return ""
-        return DETOUR_HINT.format(size=_human(size), point=view[start - 1].id)
+        return DETOUR_HINT.format(size=_human(self.session.tokens(size)), point=view[start - 1].id)
 
     def _work_start(self, end: int | None = None) -> int:
         """View index just after the user's latest message or the latest rewind or trim
@@ -1337,15 +1358,20 @@ class Engine:
         return self._context_size()
 
     def _context_size(self) -> int:
-        """Prompt tokens of the last request, plus an estimate of what came after it."""
+        """Prompt tokens of the last request, plus an estimate of what came after it.
+
+        Estimates are in real tokens (:class:`~rewind.session.TokenRatio`); the hint
+        thresholds stay in estimated ones, so calibrating changes no hint's timing."""
         view = self.session.view
+        tokens = self.session.tokens
         for index in range(len(view) - 1, -1, -1):
             usage = view[index].usage
             if usage is not None and usage.prompt_tokens:
                 tail = view[index:]
-                return usage.prompt_tokens + sum(estimate_tokens(e.message) for e in tail)
-        return estimate_tokens(SystemMessage(content=self.system_prompt)) + sum(
-            estimate_tokens(e.message) for e in view
+                return usage.prompt_tokens + tokens(sum(estimate_tokens(e.message) for e in tail))
+        return tokens(
+            estimate_tokens(SystemMessage(content=self.system_prompt))
+            + sum(estimate_tokens(e.message) for e in view)
         )
 
     def _drop_transient(self, entry: MessageEntry) -> None:

@@ -8,6 +8,7 @@ context, everything before the cut stays byte-identical and prompt-cacheable.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,7 @@ from rewind.messages import (
     Frozen,
     Message,
     ToolMessage,
+    estimate_tokens,
     new_id,
 )
 
@@ -55,9 +57,58 @@ _ENTRY: TypeAdapter[Entry] = TypeAdapter(Entry)
 EntryListener = Callable[[Entry], None]
 
 
+class TokenRatio:
+    """Real tokens per estimated one (:func:`estimate_tokens`), learned from the provider.
+
+    Between two requests with no cut in between, the prompt grows by what was added
+    meanwhile: the reply and what followed it. The provider counts the growth exactly;
+    over the estimate for the same messages, that is the ratio. Tokenizers differ and
+    so does content (digits and paths cost far more than prose), so the latest
+    :attr:`WINDOW` such pairs count, and it follows a change of model or of work.
+    """
+
+    WINDOW = 20
+    SMALLEST = 300
+    """Pairs that added less than this (estimated) are too noisy to count."""
+    BOUNDS = (0.5, 4.0)
+
+    def __init__(self) -> None:
+        self._pairs: deque[tuple[int, int]] = deque(maxlen=self.WINDOW)
+        self._prompt: int | None = None
+        self._since = 0
+
+    def feed(self, entry: Entry) -> None:
+        if isinstance(entry, CutEntry):
+            self._prompt, self._since = None, 0  # the next prompt isn't this one grown
+            return
+        size = estimate_tokens(entry.message)
+        prompt = entry.usage.prompt_tokens if entry.usage is not None else None
+        if not prompt:
+            self._since += size
+            return
+        if self._prompt is not None and self._since >= self.SMALLEST and prompt > self._prompt:
+            self._pairs.append((prompt - self._prompt, self._since))
+        self._prompt, self._since = prompt, size  # the reply goes out with the next prompt
+
+    @property
+    def ratio(self) -> float:
+        if not self._pairs:
+            return 1.0
+        real = sum(r for r, _ in self._pairs)
+        estimated = sum(e for _, e in self._pairs)
+        low, high = self.BOUNDS
+        return min(max(real / estimated, low), high)
+
+    def __call__(self, estimate: int) -> int:
+        """``estimate`` in real tokens, as best known."""
+        return round(estimate * self.ratio)
+
+
 class Session:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path
+        self.tokens = TokenRatio()
+        """Turns estimates into real tokens for this session's model (``session.tokens(n)``)."""
         self._entries: list[Entry] = []
         self._view: list[MessageEntry] = []
         self._index: dict[str, int] = {}
@@ -164,6 +215,7 @@ class Session:
             listener(entry)
 
     def _apply(self, entry: Entry) -> None:
+        self.tokens.feed(entry)
         match entry:
             case MessageEntry():
                 if entry.id in self._index:

@@ -224,6 +224,7 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
 }
 #saved.glitch::before, #saved.glitch::after { padding: 1px 6px; }
 #saved.rewinding { animation: rewind-shake 0.45s steps(6); }
+#saved.full { color: var(--accent); border-color: var(--accent); } /* 90% of the model's context */
 
 /* sub-agents: the main agent on top, one column per sub-agent below */
 #main.split #transcript { flex: 1 1 50%; min-height: 0; }
