@@ -1,11 +1,11 @@
-"""Model providers. Only OpenAI-compatible Chat Completions for now."""
+"""Model providers: OpenAI-compatible Chat Completions, and GitHub Copilot."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -25,6 +25,10 @@ from rewind.messages import (
     new_id,
 )
 from rewind.session import Usage
+
+if TYPE_CHECKING:
+    from rewind import copilot
+    from rewind.anthropic_api import AnthropicMessages
 
 JsonObject = dict[str, Any]
 
@@ -121,6 +125,10 @@ async def list_models(base_url: str, api_key: str | None = None) -> list[ModelIn
 
 
 class OpenAICompatible:
+    prefills_reasoning = True
+    """Whether a request may end with the start of a reply's thinking for the model to
+    carry on from (llama.cpp's servers allow it; the engine's thinking caps need it)."""
+
     def __init__(
         self,
         base_url: str,
@@ -139,7 +147,7 @@ class OpenAICompatible:
     @classmethod
     def from_profile(cls, profile: ModelProfile) -> OpenAICompatible:
         if profile.kind == "copilot":
-            return CopilotProvider(profile.api_key or "", send_reasoning=profile.send_reasoning)
+            return CopilotProvider(profile.api_key or "")
         return cls(profile.base_url, api_key=profile.api_key, send_reasoning=profile.send_reasoning)
 
     def request_headers(self, request: CompletionRequest) -> dict[str, str]:
@@ -211,17 +219,71 @@ class OpenAICompatible:
 
 
 class CopilotProvider(OpenAICompatible):
-    """GitHub Copilot's Chat Completions: its headers, and who started each request.
+    """GitHub Copilot: each model through the API it speaks best, with Copilot's headers.
 
-    ``x-initiator`` tells Copilot whether the user or the agent made a request;
-    only the user's count as premium requests.
+    Claude goes through Anthropic's Messages API, models that speak only OpenAI's
+    Responses API through that, and the rest through Chat Completions. Hosted models
+    keep their reasoning to themselves (no ``reasoning_content`` back, no prefill).
+    ``x-initiator`` tells Copilot whether the user or the agent made a request; only
+    the user's count as premium requests.
     """
 
-    def __init__(self, token: str, *, send_reasoning: bool = True) -> None:
+    prefills_reasoning = False
+
+    def __init__(self, token: str, *, send_reasoning: bool = False) -> None:
         from rewind import copilot
 
         super().__init__(copilot.API_URL, send_reasoning=send_reasoning)
         self._client.headers.update(copilot.headers(token))
+        self._token = token
+        self._models: dict[str, copilot.CopilotModel] | None = None
+        self._messages: AnthropicMessages | None = None
+
+    async def complete(
+        self, request: CompletionRequest, on_delta: DeltaListener | None = None
+    ) -> Completion:
+        model = await self._model(request.model)
+        api = model.api if model is not None else "chat"
+        efforts = model.reasoning_efforts if model is not None else ()
+        if api == "messages":
+            from rewind import copilot
+            from rewind.anthropic_api import AnthropicMessages
+
+            if self._messages is None:
+                self._messages = AnthropicMessages(
+                    copilot.API_URL, self._token, copilot.headers(self._token)
+                )
+            limit = model.max_output_tokens if model is not None else None
+            return await self._messages.complete(
+                request,
+                on_delta,
+                max_tokens=limit or 32000,
+                efforts=efforts,
+                headers=self.request_headers(request),
+            )
+        if api == "responses":
+            from rewind.responses_api import ResponsesAPI
+
+            return await ResponsesAPI(self._client).complete(
+                request, on_delta, efforts=efforts, headers=self.request_headers(request)
+            )
+        return await super().complete(request, on_delta)
+
+    async def _model(self, model_id: str) -> copilot.CopilotModel | None:
+        """What Copilot says about the model (listed once per provider)."""
+        from rewind import copilot
+
+        if self._models is None:
+            try:
+                self._models = {m.id: m for m in await copilot.list_models_raw(self._token)}
+            except copilot.CopilotError:
+                return None  # try again next time; Chat Completions meanwhile
+        return self._models.get(model_id)
+
+    async def aclose(self) -> None:
+        if self._messages is not None:
+            await self._messages.aclose()
+        await super().aclose()
 
     def request_headers(self, request: CompletionRequest) -> dict[str, str]:
         extra = {"x-initiator": request.initiator}

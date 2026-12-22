@@ -15,6 +15,7 @@ dependencies = [
     "uvicorn>=0.30",
     "textual>=8.2",
     "pillow>=11",
+    "anthropic>=2.24",
 ]
 
 [project.optional-dependencies]

@@ -9,7 +9,7 @@ import mimetypes
 import uuid
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -133,11 +133,25 @@ class UserMessage(Frozen):
         return cls(content=tuple(parts))
 
 
+class NativeTurn(Frozen):
+    """A reply as its provider's own API returned it, kept so signed thinking (Anthropic)
+    or encrypted reasoning (Responses) can go back verbatim to the same model.
+
+    Providers replay it only while the message still says what it says; once a rewind
+    or an edit changes the message, it is rebuilt from the plain fields instead.
+    """
+
+    api: Literal["anthropic", "responses"]
+    model: str
+    items: tuple[dict[str, Any], ...]
+
+
 class AssistantMessage(Frozen):
     role: Literal["assistant"] = "assistant"
     content: str = ""
     reasoning: str | None = None
     tool_calls: tuple[ToolCall, ...] = ()
+    native: NativeTurn | None = None
 
 
 class ToolMessage(Frozen):

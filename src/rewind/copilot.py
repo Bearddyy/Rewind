@@ -2,8 +2,8 @@
 
 Login is GitHub's OAuth device flow; the GitHub token it gives is sent as the
 bearer token to the Copilot API, which speaks OpenAI Chat Completions for the
-models that list ``/chat/completions`` (others use ``/responses`` or Anthropic's
-``/v1/messages``, which Rewind. doesn't speak yet).
+models that list ``/chat/completions``, Anthropic's Messages API for Claude, and
+OpenAI's Responses API for models that speak only that (see :class:`CopilotProvider`).
 
 Copilot models appear as ``copilot/<id>`` next to the main endpoint's.
 """
@@ -160,11 +160,24 @@ class CopilotModel:
     endpoints: tuple[str, ...]
     vision: bool
     reasoning_efforts: tuple[str, ...]
+    max_output_tokens: int | None = None
 
     @property
     def chat(self) -> bool:
-        """Whether Rewind. can use it (Chat Completions)."""
+        """Whether it speaks Chat Completions."""
         return "/chat/completions" in self.endpoints
+
+    @property
+    def api(self) -> str | None:
+        """The API Rewind. uses for it: Anthropic's Messages API where it has it, else
+        Chat Completions, else the Responses API (None: none Rewind. speaks)."""
+        if "/v1/messages" in self.endpoints:
+            return "messages"
+        if self.chat:
+            return "chat"
+        if "/responses" in self.endpoints:
+            return "responses"
+        return None
 
 
 async def list_models_raw(token: str) -> list[CopilotModel]:
@@ -185,6 +198,7 @@ async def list_models_raw(token: str) -> list[CopilotModel]:
             continue
         caps = _dict(model.get("capabilities"))
         supports = _dict(caps.get("supports"))
+        output = _dict(caps.get("limits")).get("max_output_tokens")
         efforts = supports.get("reasoning_effort")
         endpoints = model.get("supported_endpoints")
         models.append(
@@ -198,6 +212,7 @@ async def list_models_raw(token: str) -> list[CopilotModel]:
                 reasoning_efforts=tuple(str(e) for e in cast(list[Any], efforts))
                 if isinstance(efforts, list)
                 else (),
+                max_output_tokens=output if isinstance(output, int) and output > 0 else None,
             )
         )
     return sorted(models, key=lambda m: m.id)
@@ -229,7 +244,6 @@ def resolve(main: ModelProfile, data_dir: Path, model: str | None) -> ModelProfi
 async def available_models(main: ModelProfile, data_dir: Path) -> tuple[list[ModelInfo], list[str]]:
     """The main endpoint's models, then Copilot's as ``copilot/<id>`` (if logged in).
 
-    Copilot models that only speak ``/responses`` or ``/v1/messages`` are left out.
     Returns the models and any errors (one endpoint failing doesn't hide the other).
     """
     from rewind.provider import ModelInfo, list_models
@@ -244,7 +258,7 @@ async def available_models(main: ModelProfile, data_dir: Path) -> tuple[list[Mod
     if token is not None:
         try:
             for m in await list_models_raw(token):
-                if m.chat:
+                if m.api is not None:
                     name = f"GitHub Copilot · {m.name}" if m.name else "GitHub Copilot"
                     models.append(ModelInfo(PREFIX + m.id, name, None, m.vision))
         except Exception as exc:

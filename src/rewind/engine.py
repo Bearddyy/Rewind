@@ -937,7 +937,8 @@ class Engine:
                 initiator=initiator,
             )
 
-        if not cap:
+        if not cap or not getattr(self.provider, "prefills_reasoning", True):
+            # a hosted model can't be handed its thinking to finish, so no cap there
             return await self.provider.complete(request(), on_delta=on_delta)
         limit = _ThinkingCap(cap, then=on_delta)
         try:

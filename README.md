@@ -7,7 +7,8 @@ context is editable, and the harness keeps it clean.** Failed tool calls, fumble
 edits, bulky output and finished detours are rewound out of the context and
 replaced with what the agent should have seen, while the full log keeps everything.
 
-Rewind. talks to any OpenAI-compatible endpoint (llama.cpp, llama-swap, vLLM, …).
+Rewind. talks to any OpenAI-compatible endpoint (llama.cpp, llama-swap, vLLM, …), and to
+[GitHub Copilot](#github-copilot).
 
 ## Install
 
@@ -20,6 +21,23 @@ rewind --resume                   # continue the latest session (or --resume ID)
 rewind --sessions                 # list sessions
 rewind web                        # web app on http://127.0.0.1:8765
 ```
+
+## GitHub Copilot
+
+```sh
+rewind login copilot              # GitHub's device login; Copilot models appear as copilot/<id>
+```
+
+Each Copilot model is used through the API it speaks best: Claude through Anthropic's
+Messages API, models that speak only OpenAI's Responses API through that, and the rest
+through Chat Completions. Signed thinking and encrypted reasoning go back to the model
+while a reply is unchanged; once a rewind changes the history under them, they are
+dropped rather than sent stale. Only requests that answer you count as premium requests.
+
+Until GitHub approves Rewind.'s own OAuth app, Copilot offers it just a few older
+models. `rewind login copilot --client-id <ID>` logs in as another OAuth app you're
+entitled to use instead, and is remembered (`--client-id rewind` switches back);
+`--token` takes a token you already have.
 
 ## Terminal UI
 
