@@ -1,6 +1,6 @@
 [project]
 name = "rewind-harness"
-version = "0.1.0"
+version = "0.2.0"
 description = "Rewind. A typed Python agent harness built around rewinding its own context."
 readme = "README.md"
 requires-python = ">=3.12"
