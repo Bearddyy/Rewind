@@ -299,9 +299,6 @@ class LiveView(Vertical):
                 chunk = chunk.lstrip("\n")
                 self.markdown.display = True
             self.text += chunk
-            transcript = self.parent
-            if isinstance(transcript, Transcript):
-                transcript.follow()
             await self.markdown.append(chunk)
         if self.tools:
             self.tool_lines.display = True
@@ -332,15 +329,10 @@ class Transcript(VerticalScroll):
 
     def on_mount(self) -> None:
         self._splash()
-        self.call_after_refresh(self._to_end)
-
-    def follow(self) -> None:
-        """Stay at the end as content arrives, unless the user has scrolled up."""
-        if self.scroll_y >= self.max_scroll_y - 2:
-            self.call_after_refresh(self._to_end)
-
-    def _to_end(self) -> None:
-        self.scroll_end(animate=False, immediate=True)
+        # Stay at the end as content arrives (streamed text included), until the user
+        # scrolls up; back at the end, it follows again. Checking the position after
+        # each change instead lost the end whenever text grew faster than layout.
+        self.anchor()
 
     def _splash(self) -> None:
         if self.splash_text is None:
@@ -405,7 +397,6 @@ class Transcript(VerticalScroll):
         while start < len(self.items) and start < len(items) and self.items[start] is items[start]:
             start += 1
         appending = start == len(self.items)
-        self.follow()
         self.learn(items[start:])
         for view in self.views[start:]:
             if view is not None:
@@ -439,7 +430,6 @@ class Transcript(VerticalScroll):
 
     def add_notes(self, notes: Sequence[Note]) -> None:
         if notes:
-            self.follow()
             view = NoteView(notes)
             if self.live is not None and self.live.parent is self:
                 self.mount(view, before=self.live)
@@ -448,7 +438,6 @@ class Transcript(VerticalScroll):
 
     def delta(self, delta: Delta) -> None:
         if self.live is None:
-            self.follow()
             self.live = LiveView()
             self.mount(self.live)
         self.live.add(delta)

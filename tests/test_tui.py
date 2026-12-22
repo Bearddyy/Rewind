@@ -18,7 +18,7 @@ from rewind.commands import Commands
 from rewind.config import ModelProfile, Settings
 from rewind.engine import Engine, EngineConfig
 from rewind.messages import AssistantMessage, ImagePart, UserMessage, joined_text
-from rewind.provider import ModelInfo, Provider
+from rewind.provider import Completion, CompletionRequest, Delta, DeltaListener, ModelInfo, Provider
 from rewind.store import SessionStore
 from rewind.tools import ToolSet
 from rewind.tools import rewind as rewind_tool
@@ -500,3 +500,46 @@ def test_ctrl_c_twice_quits_when_there_is_nothing_to_interrupt(tmp_path: Path) -
         await settle(pilot, lambda: not app.is_running)
 
     drive(app, engine, script)
+
+
+class SlowProvider(FakeProvider):
+    """Streams each reply a line at a time, like a model writing it."""
+
+    async def complete(
+        self, request: CompletionRequest, on_delta: DeltaListener | None = None
+    ) -> Completion:
+        self.requests.append(request)
+        message = self.replies.pop(0)
+        assert isinstance(message, AssistantMessage)
+        for line in message.content.splitlines(keepends=True):
+            if on_delta is not None:
+                on_delta(Delta("text", line))
+            await asyncio.sleep(0.03)
+        return Completion(message)
+
+
+def test_the_chat_follows_a_streaming_reply_until_you_scroll_up(tmp_path: Path) -> None:
+    long = "\n\n".join(f"Paragraph {n} of a long reply." for n in range(80))
+    provider = SlowProvider([AssistantMessage(content=long), AssistantMessage(content=long)])
+    app, engine = make_app(tmp_path, provider)
+
+    def at_end() -> bool:
+        return app.main.scroll_y >= app.main.max_scroll_y - 1
+
+    async def script(pilot: Pilot[None]) -> None:
+        await send(pilot, app, "write a lot")
+        seen = 0
+        while app.running or app.main.live is not None:
+            await pilot.pause(0.1)
+            if app.main.max_scroll_y > 0:
+                seen += 1
+                assert at_end(), f"lost the end while streaming ({app.main.scroll_y=})"
+        assert seen > 3 and at_end()
+        # scrolled up, it stays put while the next reply streams in
+        await send(pilot, app, "more")
+        await settle(pilot, lambda: app.main.live is not None and app.main.max_scroll_y > 0)
+        app.main.scroll_home(animate=False, immediate=True)
+        await settle(pilot, lambda: not app.running)
+        assert app.main.scroll_y < app.main.max_scroll_y / 2
+
+    drive(app, engine, script, size=(100, 30))
