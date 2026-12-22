@@ -64,7 +64,8 @@ handed to the agent that started it.
   parent is told you stopped it and asks before starting it again.
 - Click `⟲ Rewound.`, a tool call or `░ thinking` to open it; Ctrl+O opens the
   last rewind.
-- Esc or Ctrl+C interrupts a turn; Ctrl+Q quits.
+- Esc or Ctrl+C interrupts a turn; Ctrl+C twice (when idle), Ctrl+Q or Ctrl+D on an
+  empty message quits.
 - The status bar's model, thinking, check, memory and skills settings are
   clickable. It also shows context size, tokens per second, prompt speed and the
   cache hit rate.

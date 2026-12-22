@@ -487,3 +487,16 @@ def test_the_bars_show_how_full_the_context_is_and_what_rewinds_kept_out(tmp_pat
     assert "saved" in top and "/1.0k" in status and status.split()[0] in "○◔◑◕●"
     top, _ = bars("hosted", "https://api.example.com/v1")  # someone else's: what was never sent
     assert "unsent" in top
+
+
+def test_ctrl_c_twice_quits_when_there_is_nothing_to_interrupt(tmp_path: Path) -> None:
+    app, engine, _ = fake(tmp_path, [AssistantMessage(content="ok")])
+
+    async def script(pilot: Pilot[None]) -> None:
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+        assert app.is_running  # the first only says how
+        await pilot.press("ctrl+c")
+        await settle(pilot, lambda: not app.is_running)
+
+    drive(app, engine, script)

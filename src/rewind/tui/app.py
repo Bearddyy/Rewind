@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import Awaitable, Callable
 from typing import ClassVar
 
@@ -65,7 +66,7 @@ COMMANDS = ("/model", "/think", "/check", "/memory", "/skills", "/agents", "/sto
 HINT = (
     "Enter sends · Ctrl+J new line · @file.png or drop an image to attach\n"
     "Tab moves between panes · in a sub-agent pane, s stops it · Ctrl+N jumps to the next one\n"
-    "Ctrl+O opens the last rewind · Esc or Ctrl+C interrupts · Ctrl+Q quits · /help"
+    "Ctrl+O opens the last rewind · Esc / Ctrl+C interrupts · Ctrl+C twice quits · /help"
 )
 
 KEYS_HELP = [
@@ -74,9 +75,15 @@ KEYS_HELP = [
     Note.of("      in a pane: s stops it · ↑↓ PgUp PgDn scroll · Esc back to the composer"),
     Note.of("      Ctrl+N next sub-agent · Ctrl+O open or close the last rewind"),
     Note.of("      Esc / Ctrl+C interrupt the turn (Ctrl+C copies a selection when idle)"),
-    Note.of("      Ctrl+Q quits · the status bar's settings are clickable"),
+    Note.of(
+        "      Ctrl+C twice (when idle) or Ctrl+Q quits · the status bar's settings are clickable"
+    ),
     Note.of("/engine [show|hide]: the engine's rewind prompts in the chat (hidden by default)"),
 ]
+
+
+QUIT_WINDOW = 2.0
+"""Seconds within which a second Ctrl+C (with nothing to interrupt or copy) quits."""
 
 
 class RewindApp(App[None]):
@@ -102,6 +109,8 @@ class RewindApp(App[None]):
         endpoint's and Copilot's."""
         super().__init__()
         self._models = models or self._available_models
+        self._quit_armed = -QUIT_WINDOW
+        """When Ctrl+C last asked to be pressed again to quit."""
         self.limits: dict[str, int] = {}
         """Context limits by model id, as listed."""
         self.commands = commands
@@ -471,8 +480,14 @@ class RewindApp(App[None]):
         if selected:
             self.copy_to_clipboard(selected)
             self.notify("Copied.")
-        else:
-            self.notify("Nothing running. Ctrl+Q quits.")
+            return
+        # Ctrl+Q doesn't reach every terminal: a second Ctrl+C soon after quits too
+        now = time.monotonic()
+        if now - self._quit_armed <= QUIT_WINDOW:
+            self.run_worker(self.action_quit())
+            return
+        self._quit_armed = now
+        self.notify("Press Ctrl+C again to quit.", timeout=QUIT_WINDOW)
 
     async def action_quit_if_empty(self) -> None:
         if self.focused is self.composer and self.composer.text:
