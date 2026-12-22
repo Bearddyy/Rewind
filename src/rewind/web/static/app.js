@@ -237,6 +237,22 @@ const MODE_HELP = {
 };
 const MODE_BARS = { learn: "▓▓", use: "▒", off: "░" };
 const THINKING = ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const SCHEME_COLOURS = { dos: "#0000aa", arcade: "#262b32" };
+
+function applyScheme(value) {
+  const scheme = value === "arcade" ? "arcade" : "dos";
+  document.documentElement.dataset.scheme = scheme;
+  document.querySelector('meta[name="theme-color"]').content = SCHEME_COLOURS[scheme];
+  for (const button of document.querySelectorAll("[data-scheme]")) {
+    button.setAttribute("aria-checked", String(button.dataset.scheme === scheme));
+  }
+}
+
+function setScheme(value) {
+  const scheme = value === "arcade" ? "arcade" : "dos";
+  localStorage.setItem("rewind.scheme", scheme);
+  applyScheme(scheme);
+}
 
 function prefs() {
   return {
@@ -1294,6 +1310,12 @@ $("#chat-menu").addEventListener("click", (event) => {
   togglePopover("#chat-actions", $("#chat-menu"));
 });
 $("#chat-actions").addEventListener("click", (event) => {
+  const schemeButton = event.target.closest("[data-scheme]");
+  if (schemeButton) {
+    setScheme(schemeButton.dataset.scheme);
+    $("#chat-actions").hidden = true;
+    return;
+  }
   const action = event.target.closest("[data-action]")?.dataset.action;
   if (!action) return;
   $("#chat-actions").hidden = true;
@@ -1348,6 +1370,7 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) loadSessions();
 });
 
+applyScheme(localStorage.getItem("rewind.scheme"));
 $(".splash").textContent = SPLASH;
 paintDither();
 setInterval(paintDither, 2500);

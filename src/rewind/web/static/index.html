@@ -4,6 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#0000aa">
+<script>
+try {
+  if (localStorage.getItem("rewind.scheme") === "arcade") {
+    document.documentElement.dataset.scheme = "arcade";
+    document.querySelector('meta[name="theme-color"]').content = "#262B32";
+  }
+} catch {}
+</script>
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Rewind.</title>
 <link rel="manifest" href="/manifest.webmanifest">
@@ -38,6 +46,9 @@
         <div id="chat-actions" class="popover menu" role="menu" hidden>
           <button type="button" role="menuitem" data-action="rename"><span class="ico" data-text="▌▁">▌▁</span>rename</button>
           <button type="button" role="menuitem" data-action="restart"><span class="ico" data-text="↻">↻</span>restart Rewind</button>
+          <div class="menu-label">colour scheme</div>
+          <button type="button" role="menuitemradio" data-scheme="dos" aria-checked="true" title="VGA blue, white ink and red/cyan glitches"><span class="ico" data-text="■">■</span>DOS blue</button>
+          <button type="button" role="menuitemradio" data-scheme="arcade" aria-checked="false" title="Arcade charcoal, cream and orange-red"><span class="ico" data-text="◆">◆</span>Arcade</button>
           <button type="button" role="menuitem" data-action="archive"><span class="ico" data-text="▙▟">▙▟</span>archive</button>
           <button type="button" role="menuitem" data-action="delete" class="danger"><span class="ico" data-text="▓╳">▓╳</span>delete for good</button>
         </div>

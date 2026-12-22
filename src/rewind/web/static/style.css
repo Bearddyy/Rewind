@@ -13,6 +13,17 @@
   --side-w: 270px;
 }
 
+/* A warm arcade palette: charcoal, navy, cream and orange-red. */
+:root[data-scheme="arcade"] {
+  --bg: #262b32;
+  --bg-deep: #343f52;
+  --fg: #f5e6c8;
+  --accent: #e84a1c;
+  --accent-ink: #e84a1c;
+  --cyan: #f5e6c8;
+  --muted: #b8b4a8;
+}
+
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body {
@@ -270,6 +281,17 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
 .menu button.danger:hover, .menu button.danger:focus-visible { background: var(--accent); color: var(--bg); }
 .menu .ico { width: 3ch; color: var(--cyan); }
 .menu button:hover .ico, .menu button:focus-visible .ico { color: inherit; }
+.menu-label {
+  padding: 7px 14px 3px;
+  color: var(--muted);
+  font: 11px var(--mono);
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+.menu button[aria-checked="true"] { color: var(--cyan); }
+.menu button[aria-checked="true"]::after { content: "✓"; margin-left: auto; }
+.menu button[aria-checked="true"]:hover,
+.menu button[aria-checked="true"]:focus-visible { color: var(--bg); }
 
 /* glitchy icons: split red/cyan copies jump about on hover */
 .ico { position: relative; display: inline-block; font-family: var(--mono); }
