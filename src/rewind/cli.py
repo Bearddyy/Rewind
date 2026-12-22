@@ -586,9 +586,12 @@ def login_main(argv: list[str]) -> int:
     path = copilot.save_token(data_dir, token, None if by_hand else app, host=host, api_url=api_url)
     if api_url != copilot.API_URL:
         print(f"Copilot API: {api_url}")
-    usable = [m.id for m in models if m.chat]
+    usable = [m.id for m in models if m.api is not None]  # as the model pickers list them
+    other = [m.id for m in models if m.api is None]
     print(f"Logged in. Token saved to {path}; models appear as copilot/<id>.")
     print(f"Copilot offers {len(usable)} model(s) here: {', '.join(usable) or 'none'}.")
+    if other:
+        print(f"Not usable (no API Rewind. speaks): {', '.join(other)}.")
     return 0
 
 
