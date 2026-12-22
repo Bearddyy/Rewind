@@ -21,7 +21,7 @@ MAIN = ModelProfile("main", "http://localhost:8080/v1", "local-model")
 def test_token_is_private_and_resolves_copilot_ids(tmp_path: Path) -> None:
     with pytest.raises(copilot.CopilotError, match="rewind login copilot"):
         copilot.resolve(MAIN, tmp_path, "copilot/gpt-5-mini")
-    path = copilot.save_token(tmp_path, "gho_secret")
+    path = copilot.save_token(tmp_path, "gho_secret", copilot.CLIENT_ID)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     profile = copilot.resolve(MAIN, tmp_path, "copilot/gpt-5-mini")
     assert (profile.kind, profile.model, profile.api_key) == ("copilot", "gpt-5-mini", "gho_secret")
@@ -75,7 +75,7 @@ def test_switching_endpoint_switches_provider(tmp_path: Path) -> None:
         return other
 
     engine._provider_factory = factory  # pyright: ignore[reportPrivateUsage]
-    copilot.save_token(tmp_path, "gho_x")
+    copilot.save_token(tmp_path, "gho_x", copilot.CLIENT_ID)
     engine.set_model(profile=copilot.resolve(engine.config.model, tmp_path, "copilot/gpt-5-mini"))
     assert engine.provider is other
     reply = asyncio.run(engine.run("hi"))
@@ -91,3 +91,18 @@ def test_web_refuses_copilot_models_without_login(tmp_path: Path) -> None:
         assert bad.status_code == 400 and "login" in bad.json()["error"]
         off = client.patch(f"/api/sessions/{chat['id']}", json={"check": False}).json()
         assert off["check"] is False
+
+
+def test_the_chosen_app_is_remembered_and_its_logins_kept_apart(tmp_path: Path) -> None:
+    assert copilot.client_id(tmp_path) == copilot.CLIENT_ID
+    copilot.save_token(tmp_path, "gho_own", copilot.CLIENT_ID)
+    copilot.choose_client_id(tmp_path, "Ov23other")
+    assert copilot.client_id(tmp_path) == "Ov23other"
+    assert copilot.load_token(tmp_path) is None  # Rewind.'s login isn't the other app's
+    copilot.save_token(tmp_path, "gho_other", "Ov23other")
+    assert copilot.load_token(tmp_path) == "gho_other"
+    copilot.choose_client_id(tmp_path, None)
+    assert copilot.client_id(tmp_path) == copilot.CLIENT_ID
+    assert copilot.load_token(tmp_path) is None
+    copilot.save_token(tmp_path, "pasted", None)  # a token given by hand works with either
+    assert copilot.load_token(tmp_path) == "pasted"

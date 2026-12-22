@@ -519,13 +519,35 @@ async def _plain(args: argparse.Namespace, commands: Commands) -> int:
 
 
 def login_main(argv: list[str]) -> int:
-    """``rewind login copilot [--token]``: GitHub's device flow, or a token you already have
-    (read from stdin, or asked for without echoing it); it goes in the data folder."""
-    if argv not in (["copilot"], ["copilot", "--token"]):
-        print("usage: rewind login copilot [--token]")
+    """``rewind login copilot [--token] [--client-id ID]``: log in to GitHub Copilot.
+
+    GitHub's device flow, as Rewind.'s own OAuth app unless ``--client-id`` names
+    another (remembered for later logins; ``--client-id rewind`` goes back). With
+    ``--token``, a token you already have instead (read from stdin, or asked for
+    without echoing it). The login goes in the data folder.
+    """
+    usage = "usage: rewind login copilot [--token] [--client-id ID|rewind]"
+    args = argv[1:]
+    chosen: str | None = None
+    if "--client-id" in args:
+        at = args.index("--client-id")
+        if at + 1 >= len(args):
+            print(usage)
+            return 2
+        chosen = args[at + 1]
+        del args[at : at + 2]
+    by_hand = "--token" in args
+    if argv[:1] != ["copilot"] or [a for a in args if a != "--token"]:
+        print(usage)
         return 2
+    data_dir = Settings.from_env().data_dir
+    if chosen is not None:
+        copilot.choose_client_id(data_dir, None if chosen == "rewind" else chosen)
+    app = copilot.client_id(data_dir)
+    if app != copilot.CLIENT_ID and not by_hand:
+        print(theme.paint(f"Logging in as OAuth app {app}, not Rewind.'s own.", theme.ACCENT_INK))
     try:
-        if argv[1:] == ["--token"]:
+        if by_hand:
             import getpass
 
             token = sys.stdin.readline() if not sys.stdin.isatty() else getpass.getpass("Token: ")
@@ -540,12 +562,12 @@ def login_main(argv: list[str]) -> int:
                     f"Open {url} and enter {theme.paint(code, theme.CYAN)} (waiting…)", flush=True
                 )
 
-            token = asyncio.run(copilot.device_login(show))
+            token = asyncio.run(copilot.device_login(show, client_id=app))
         models = asyncio.run(copilot.list_models_raw(token))
     except copilot.CopilotError as exc:
         print(theme.paint(f"[error] {exc}", theme.ACCENT_INK))
         return 1
-    path = copilot.save_token(Settings.from_env().data_dir, token)
+    path = copilot.save_token(data_dir, token, None if by_hand else app)
     usable = [m.id for m in models if m.chat]
     print(f"Logged in. Token saved to {path}; models appear as copilot/<id>.")
     print(f"Copilot offers {len(usable)} model(s) here: {', '.join(usable) or 'none'}.")

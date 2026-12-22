@@ -29,9 +29,13 @@ API_URL = "https://api.githubcopilot.com"
 API_VERSION = "2026-06-01"
 PREFIX = "copilot/"
 CLIENT_ID_ENV = "REWIND_COPILOT_CLIENT_ID"
-"""The GitHub OAuth app used to log in (needs the device flow enabled)."""
-CLIENT_ID: str | None = "Ov23lieZAnNGeRjyvyRW"
-"""Rewind.'s own OAuth app (client IDs are public); ``REWIND_COPILOT_CLIENT_ID`` overrides it."""
+"""Overrides the GitHub OAuth app used to log in (it needs the device flow enabled)."""
+CLIENT_ID = "Ov23lieZAnNGeRjyvyRW"
+"""Rewind.'s own OAuth app (client IDs are public).
+
+Until GitHub approves it, Copilot only offers it a few old models. ``rewind login
+copilot --client-id <ID>`` logs in as another app instead, and is remembered.
+"""
 USER_AGENT = "rewind-harness"
 
 
@@ -43,26 +47,60 @@ def token_path(data_dir: Path) -> Path:
     return data_dir / "auth" / "copilot.json"
 
 
+def app_path(data_dir: Path) -> Path:
+    return data_dir / "auth" / "copilot-app.json"
+
+
+def client_id(data_dir: Path) -> str:
+    """The OAuth app logins use: ``REWIND_COPILOT_CLIENT_ID``, else the one chosen with
+    ``--client-id``, else Rewind.'s own."""
+    chosen = _read(app_path(data_dir)).get("client_id")
+    return os.environ.get(CLIENT_ID_ENV) or (chosen if isinstance(chosen, str) else CLIENT_ID)
+
+
+def choose_client_id(data_dir: Path, chosen: str | None) -> None:
+    """Remember the app to log in as (None: Rewind.'s own)."""
+    path = app_path(data_dir)
+    if chosen is None or chosen == CLIENT_ID:
+        path.unlink(missing_ok=True)
+    else:
+        _write_private(path, {"client_id": chosen})
+
+
 def load_token(data_dir: Path) -> str | None:
-    path = token_path(data_dir)
-    if not path.exists():
+    """The saved token, unless it came from a different app than the one chosen now."""
+    data = _read(token_path(data_dir))
+    token = data.get("token")
+    if not isinstance(token, str) or not token:
         return None
+    issuer = data.get("client_id", CLIENT_ID)  # older logins were Rewind.'s own app
+    if issuer is not None and issuer != client_id(data_dir):
+        return None
+    return token
+
+
+def save_token(data_dir: Path, token: str, issuer: str | None) -> Path:
+    """Save a login; ``issuer`` is the app it came from (None: a token given by hand)."""
+    path = token_path(data_dir)
+    _write_private(path, {"token": token, "client_id": issuer})
+    return path
+
+
+def _read(path: Path) -> dict[str, Any]:
     try:
         data: Any = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError:
-        return None
-    token = cast(dict[str, Any], data).get("token") if isinstance(data, dict) else None
-    return token if isinstance(token, str) and token else None
+    except (OSError, ValueError):
+        return {}
+    return cast(dict[str, Any], data) if isinstance(data, dict) else {}
 
 
-def save_token(data_dir: Path, token: str) -> Path:
-    path = token_path(data_dir)
+def _write_private(path: Path, data: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path.with_suffix(".tmp"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump({"token": token}, fh)
-    path.with_suffix(".tmp").replace(path)
-    return path
+        json.dump(data, fh)
+    tmp.replace(path)
 
 
 def headers(token: str) -> dict[str, str]:
@@ -76,12 +114,9 @@ def headers(token: str) -> dict[str, str]:
 
 
 async def device_login(
-    show: Callable[[str, str], None], *, client_id: str | None = None, host: str = "github.com"
+    show: Callable[[str, str], None], *, client_id: str = CLIENT_ID, host: str = "github.com"
 ) -> str:
     """Run GitHub's device flow: ``show(url, code)``, then wait for the user to approve."""
-    client_id = client_id or os.environ.get(CLIENT_ID_ENV) or CLIENT_ID
-    if not client_id:
-        raise CopilotError(f"no OAuth app: set {CLIENT_ID_ENV}")
     accept = {"Accept": "application/json", "User-Agent": USER_AGENT}
     async with httpx.AsyncClient(timeout=30) as client:
         response = await client.post(
@@ -183,7 +218,9 @@ def resolve(main: ModelProfile, data_dir: Path, model: str | None) -> ModelProfi
         )
     token = load_token(data_dir)
     if token is None:
-        raise CopilotError("not logged in to Copilot: run `rewind login copilot`")
+        raise CopilotError(
+            "not logged in to Copilot (or logged in as another app): run `rewind login copilot`"
+        )
     return ModelProfile(
         name="copilot", base_url=API_URL, model=model[len(PREFIX) :], api_key=token, kind="copilot"
     )
