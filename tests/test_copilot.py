@@ -4,6 +4,7 @@ import asyncio
 import stat
 from pathlib import Path
 
+import httpx
 import pytest
 from helpers import FakeProvider, call, make_engine, says
 from starlette.testclient import TestClient
@@ -106,3 +107,48 @@ def test_the_chosen_app_is_remembered_and_its_logins_kept_apart(tmp_path: Path) 
     assert copilot.load_token(tmp_path) is None
     copilot.save_token(tmp_path, "pasted", None)  # a token given by hand works with either
     assert copilot.load_token(tmp_path) == "pasted"
+
+
+def test_an_enterprise_github_is_remembered_and_its_api_used(tmp_path: Path) -> None:
+    copilot.save_token(tmp_path, "gho_home", copilot.CLIENT_ID)
+    copilot.choose_host(tmp_path, "https://Corp.ghe.com/")
+    assert copilot.host(tmp_path) == "corp.ghe.com"
+    assert copilot.load_token(tmp_path) is None  # a github.com login isn't corp's
+    copilot.choose_client_id(tmp_path, "Ov23corp")  # both remembered, side by side
+    assert (copilot.host(tmp_path), copilot.client_id(tmp_path)) == ("corp.ghe.com", "Ov23corp")
+    api = "https://copilot-api.corp.ghe.com"
+    copilot.save_token(tmp_path, "gho_corp", "Ov23corp", host="corp.ghe.com", api_url=api)
+    profile = copilot.resolve(MAIN, tmp_path, "copilot/claude-x")
+    assert (profile.base_url, profile.api_key) == (api, "gho_corp")
+    copilot.choose_host(tmp_path, "github.com")
+    assert copilot.host(tmp_path) == copilot.HOST and copilot.load_token(tmp_path) is None
+    assert copilot.client_id(tmp_path) == "Ov23corp"  # going back leaves the app chosen
+
+
+def test_where_each_github_keeps_its_apis(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert copilot.rest_url("github.com") == "https://api.github.com"
+    assert copilot.rest_url("corp.ghe.com") == "https://api.corp.ghe.com"
+    assert copilot.rest_url("git.corp.example") == "https://git.corp.example/api/v3"
+    asked: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        if "down" in str(request.url):
+            raise httpx.ConnectError("down")
+        return httpx.Response(200, json={"endpoints": {"api": "https://api.business.example/"}})
+
+    real = httpx.AsyncClient
+
+    def client(**kw: object) -> httpx.AsyncClient:
+        return real(transport=httpx.MockTransport(answer), **kw)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(copilot.httpx, "AsyncClient", client)
+
+    def find(host: str) -> str:
+        return asyncio.run(copilot.find_api_url("gho_x", host))
+
+    assert find("corp.ghe.com") == "https://api.business.example"  # as Copilot says
+    assert asked[-1] == "https://api.corp.ghe.com/copilot_internal/user"
+    # when it won't say: the documented pattern on ghe.com, else github.com's
+    assert find("down.ghe.com") == "https://copilot-api.down.ghe.com"
+    assert find("git.down.example") == copilot.API_URL

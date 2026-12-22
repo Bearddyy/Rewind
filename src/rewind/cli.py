@@ -519,31 +519,46 @@ async def _plain(args: argparse.Namespace, commands: Commands) -> int:
 
 
 def login_main(argv: list[str]) -> int:
-    """``rewind login copilot [--token] [--client-id ID]``: log in to GitHub Copilot.
+    """``rewind login copilot [--token] [--client-id ID] [--host HOST]``: log in to
+    GitHub Copilot.
 
     GitHub's device flow, as Rewind.'s own OAuth app unless ``--client-id`` names
-    another (remembered for later logins; ``--client-id rewind`` goes back). With
+    another (``--client-id rewind`` goes back), on github.com unless ``--host`` names
+    an enterprise's own GitHub (``<company>.ghe.com``, or a GitHub Enterprise Server;
+    ``--host github.com`` goes back). Both are remembered for later logins. OAuth apps
+    belong to one GitHub, so on another host the app must be registered there. With
     ``--token``, a token you already have instead (read from stdin, or asked for
     without echoing it). The login goes in the data folder.
     """
-    usage = "usage: rewind login copilot [--token] [--client-id ID|rewind]"
+    usage = "usage: rewind login copilot [--token] [--client-id ID|rewind] [--host HOST]"
     args = argv[1:]
-    chosen: str | None = None
-    if "--client-id" in args:
-        at = args.index("--client-id")
-        if at + 1 >= len(args):
-            print(usage)
-            return 2
-        chosen = args[at + 1]
-        del args[at : at + 2]
+    options: dict[str, str] = {}
+    for flag in ("--client-id", "--host"):
+        if flag in args:
+            at = args.index(flag)
+            if at + 1 >= len(args):
+                print(usage)
+                return 2
+            options[flag] = args[at + 1]
+            del args[at : at + 2]
     by_hand = "--token" in args
     if argv[:1] != ["copilot"] or [a for a in args if a != "--token"]:
         print(usage)
         return 2
     data_dir = Settings.from_env().data_dir
-    if chosen is not None:
+    if "--client-id" in options:
+        chosen = options["--client-id"]
         copilot.choose_client_id(data_dir, None if chosen == "rewind" else chosen)
-    app = copilot.client_id(data_dir)
+    if "--host" in options:
+        copilot.choose_host(data_dir, options["--host"])
+    app, host = copilot.client_id(data_dir), copilot.host(data_dir)
+    if host != copilot.HOST:
+        print(theme.paint(f"Logging in to {host}, not github.com.", theme.ACCENT_INK))
+        if app == copilot.CLIENT_ID and not by_hand:
+            print(
+                "Rewind.'s own OAuth app is registered on github.com only: if the login "
+                f"fails, register one on {host} and pass its --client-id."
+            )
     if app != copilot.CLIENT_ID and not by_hand:
         print(theme.paint(f"Logging in as OAuth app {app}, not Rewind.'s own.", theme.ACCENT_INK))
     try:
@@ -562,12 +577,15 @@ def login_main(argv: list[str]) -> int:
                     f"Open {url} and enter {theme.paint(code, theme.CYAN)} (waiting…)", flush=True
                 )
 
-            token = asyncio.run(copilot.device_login(show, client_id=app))
-        models = asyncio.run(copilot.list_models_raw(token))
+            token = asyncio.run(copilot.device_login(show, client_id=app, host=host))
+        api_url = asyncio.run(copilot.find_api_url(token, host))
+        models = asyncio.run(copilot.list_models_raw(token, api_url))
     except copilot.CopilotError as exc:
         print(theme.paint(f"[error] {exc}", theme.ACCENT_INK))
         return 1
-    path = copilot.save_token(data_dir, token, None if by_hand else app)
+    path = copilot.save_token(data_dir, token, None if by_hand else app, host=host, api_url=api_url)
+    if api_url != copilot.API_URL:
+        print(f"Copilot API: {api_url}")
     usable = [m.id for m in models if m.chat]
     print(f"Logged in. Token saved to {path}; models appear as copilot/<id>.")
     print(f"Copilot offers {len(usable)} model(s) here: {', '.join(usable) or 'none'}.")

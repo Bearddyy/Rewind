@@ -39,6 +39,12 @@ models. `rewind login copilot --client-id <ID>` logs in as another OAuth app you
 entitled to use instead, and is remembered (`--client-id rewind` switches back);
 `--token` takes a token you already have.
 
+An enterprise on its own GitHub logs in with `--host`, e.g.
+`rewind login copilot --host <company>.ghe.com` (or a GitHub Enterprise Server's host
+name; `--host github.com` switches back). Rewind. asks Copilot where that account's API
+is and sends its requests there. OAuth apps belong to one GitHub, so on another host
+use an app registered there (`--client-id`) or `--token`.
+
 ## Terminal UI
 
 In a terminal, `rewind` opens a full-screen UI in the same look as the web app:

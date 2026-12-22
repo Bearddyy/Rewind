@@ -6,6 +6,10 @@ models that list ``/chat/completions``, Anthropic's Messages API for Claude, and
 OpenAI's Responses API for models that speak only that (see :class:`CopilotProvider`).
 
 Copilot models appear as ``copilot/<id>`` next to the main endpoint's.
+
+An enterprise on its own GitHub (``<company>.ghe.com``, or a GitHub Enterprise
+Server) logs in with ``--host``; Copilot names its API endpoint for each login
+(``copilot_internal/user``), so the requests go wherever that account's Copilot is.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -26,6 +31,8 @@ if TYPE_CHECKING:
     from rewind.provider import ModelInfo
 
 API_URL = "https://api.githubcopilot.com"
+"""github.com's Copilot API, for logins that don't name their own."""
+HOST = "github.com"
 API_VERSION = "2026-06-01"
 PREFIX = "copilot/"
 CLIENT_ID_ENV = "REWIND_COPILOT_CLIENT_ID"
@@ -60,15 +67,50 @@ def client_id(data_dir: Path) -> str:
 
 def choose_client_id(data_dir: Path, chosen: str | None) -> None:
     """Remember the app to log in as (None: Rewind.'s own)."""
+    _choose(data_dir, "client_id", None if chosen == CLIENT_ID else chosen)
+
+
+def host(data_dir: Path) -> str:
+    """The GitHub logins go to: the one chosen with ``--host``, else github.com."""
+    chosen = _read(app_path(data_dir)).get("host")
+    return chosen if isinstance(chosen, str) and chosen else HOST
+
+
+def choose_host(data_dir: Path, chosen: str | None) -> None:
+    """Remember the GitHub to log in to (None: github.com)."""
+    _choose(data_dir, "host", None if chosen is None or normal_host(chosen) == HOST else chosen)
+
+
+def normal_host(given: str) -> str:
+    """``https://Company.ghe.com/`` and the like as a bare host name."""
+    text = given.strip().lower()
+    if "://" in text:
+        text = urlsplit(text).netloc
+    return text.strip("/") or HOST
+
+
+def _choose(data_dir: Path, key: str, value: str | None) -> None:
     path = app_path(data_dir)
-    if chosen is None or chosen == CLIENT_ID:
-        path.unlink(missing_ok=True)
+    data = _read(path)
+    if value is None:
+        data.pop(key, None)
     else:
-        _write_private(path, {"client_id": chosen})
+        data[key] = normal_host(value) if key == "host" else value
+    if data:
+        _write_private(path, data)
+    else:
+        path.unlink(missing_ok=True)
 
 
-def load_token(data_dir: Path) -> str | None:
-    """The saved token, unless it came from a different app than the one chosen now."""
+@dataclass(frozen=True)
+class Login:
+    token: str
+    api_url: str
+    """Where this account's Copilot API is."""
+
+
+def load_login(data_dir: Path) -> Login | None:
+    """The saved login, unless it came from another app or GitHub than the ones chosen now."""
     data = _read(token_path(data_dir))
     token = data.get("token")
     if not isinstance(token, str) or not token:
@@ -76,14 +118,66 @@ def load_token(data_dir: Path) -> str | None:
     issuer = data.get("client_id", CLIENT_ID)  # older logins were Rewind.'s own app
     if issuer is not None and issuer != client_id(data_dir):
         return None
-    return token
+    if data.get("host", HOST) != host(data_dir):
+        return None
+    api_url = data.get("api_url")
+    return Login(token, api_url if isinstance(api_url, str) and api_url else API_URL)
 
 
-def save_token(data_dir: Path, token: str, issuer: str | None) -> Path:
+def load_token(data_dir: Path) -> str | None:
+    """The saved login's token (see :func:`load_login`)."""
+    login = load_login(data_dir)
+    return login.token if login is not None else None
+
+
+def save_token(
+    data_dir: Path,
+    token: str,
+    issuer: str | None,
+    *,
+    host: str = HOST,
+    api_url: str = API_URL,
+) -> Path:
     """Save a login; ``issuer`` is the app it came from (None: a token given by hand)."""
     path = token_path(data_dir)
-    _write_private(path, {"token": token, "client_id": issuer})
+    data: dict[str, Any] = {"token": token, "client_id": issuer}
+    if host != HOST or api_url != API_URL:
+        data |= {"host": host, "api_url": api_url}
+    _write_private(path, data)
     return path
+
+
+def rest_url(host: str) -> str:
+    """GitHub's REST API on ``host``: api.github.com, ``api.<company>.ghe.com``, or a
+    GitHub Enterprise Server's ``/api/v3``."""
+    if host == HOST:
+        return "https://api.github.com"
+    if host.endswith(".ghe.com"):
+        return f"https://api.{host}"
+    return f"https://{host}/api/v3"
+
+
+async def find_api_url(token: str, host: str = HOST) -> str:
+    """Where this login's Copilot API is, as Copilot says (``endpoints.api``).
+
+    If it won't say, github.com's, or ``copilot-api.<company>.ghe.com`` (the documented
+    pattern) for a ghe.com enterprise.
+    """
+    fallback = f"https://copilot-api.{host}" if host.endswith(".ghe.com") else API_URL
+    request = {"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT}
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.get(
+                f"{rest_url(host)}/copilot_internal/user",
+                headers={**request, "Accept": "application/json"},
+            )
+        if response.status_code >= 400:
+            return fallback
+        data: Any = response.json()
+    except (httpx.HTTPError, ValueError):
+        return fallback
+    api = _dict(_dict(data).get("endpoints")).get("api")
+    return api.rstrip("/") if isinstance(api, str) and api.startswith("https://") else fallback
 
 
 def _read(path: Path) -> dict[str, Any]:
@@ -114,7 +208,7 @@ def headers(token: str) -> dict[str, str]:
 
 
 async def device_login(
-    show: Callable[[str, str], None], *, client_id: str = CLIENT_ID, host: str = "github.com"
+    show: Callable[[str, str], None], *, client_id: str = CLIENT_ID, host: str = HOST
 ) -> str:
     """Run GitHub's device flow: ``show(url, code)``, then wait for the user to approve."""
     accept = {"Accept": "application/json", "User-Agent": USER_AGENT}
@@ -182,10 +276,10 @@ class CopilotModel:
         return None
 
 
-async def list_models_raw(token: str) -> list[CopilotModel]:
+async def list_models_raw(token: str, api_url: str = API_URL) -> list[CopilotModel]:
     """The models this account may use (enabled, in the model picker)."""
     async with httpx.AsyncClient(timeout=15) as client:
-        response = await client.get(f"{API_URL}/models", headers=headers(token))
+        response = await client.get(f"{api_url}/models", headers=headers(token))
     if response.status_code >= 400:
         raise CopilotError(f"listing models: HTTP {response.status_code}: {response.text[:300]}")
     data: Any = response.json()
@@ -235,13 +329,18 @@ def resolve(main: ModelProfile, data_dir: Path, model: str | None) -> ModelProfi
             params=main.params,
             send_reasoning=main.send_reasoning,
         )
-    token = load_token(data_dir)
-    if token is None:
+    login = load_login(data_dir)
+    if login is None:
         raise CopilotError(
-            "not logged in to Copilot (or logged in as another app): run `rewind login copilot`"
+            "not logged in to Copilot (or logged in as another app or GitHub): "
+            "run `rewind login copilot`"
         )
     return ModelProfile(
-        name="copilot", base_url=API_URL, model=model[len(PREFIX) :], api_key=token, kind="copilot"
+        name="copilot",
+        base_url=login.api_url,
+        model=model[len(PREFIX) :],
+        api_key=login.token,
+        kind="copilot",
     )
 
 
@@ -258,10 +357,10 @@ async def available_models(main: ModelProfile, data_dir: Path) -> tuple[list[Mod
         models += await list_models(main.base_url, main.api_key, hosted=not is_local(main.base_url))
     except Exception as exc:
         errors.append(f"{type(exc).__name__}: {exc}")
-    token = load_token(data_dir)
-    if token is not None:
+    login = load_login(data_dir)
+    if login is not None:
         try:
-            for m in await list_models_raw(token):
+            for m in await list_models_raw(login.token, login.api_url):
                 if m.api is not None:
                     name = f"GitHub Copilot · {m.name}" if m.name else "GitHub Copilot"
                     models.append(

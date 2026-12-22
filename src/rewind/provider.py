@@ -165,7 +165,7 @@ class OpenAICompatible:
     @classmethod
     def from_profile(cls, profile: ModelProfile) -> OpenAICompatible:
         if profile.kind == "copilot":
-            return CopilotProvider(profile.api_key or "")
+            return CopilotProvider(profile.api_key or "", api_url=profile.base_url)
         return cls(profile.base_url, api_key=profile.api_key, send_reasoning=profile.send_reasoning)
 
     def request_headers(self, request: CompletionRequest) -> dict[str, str]:
@@ -248,10 +248,14 @@ class CopilotProvider(OpenAICompatible):
 
     prefills_reasoning = False
 
-    def __init__(self, token: str, *, send_reasoning: bool = False) -> None:
+    def __init__(
+        self, token: str, *, api_url: str | None = None, send_reasoning: bool = False
+    ) -> None:
+        """``api_url``: where this login's Copilot API is (default: github.com's)."""
         from rewind import copilot
 
-        super().__init__(copilot.API_URL, send_reasoning=send_reasoning)
+        self._api_url = api_url or copilot.API_URL
+        super().__init__(self._api_url, send_reasoning=send_reasoning)
         self._client.headers.update(copilot.headers(token))
         self._token = token
         self._models: dict[str, copilot.CopilotModel] | None = None
@@ -271,7 +275,7 @@ class CopilotProvider(OpenAICompatible):
                 # Copilot bills by request, not token: the longer cache costs nothing
                 # and outlasts a pause between messages.
                 self._messages = AnthropicMessages(
-                    copilot.API_URL, self._token, copilot.headers(self._token), cache_ttl="1h"
+                    self._api_url, self._token, copilot.headers(self._token), cache_ttl="1h"
                 )
             limit = model.max_output_tokens if model is not None else None
             return await self._messages.complete(
@@ -295,7 +299,8 @@ class CopilotProvider(OpenAICompatible):
 
         if self._models is None:
             try:
-                self._models = {m.id: m for m in await copilot.list_models_raw(self._token)}
+                listed = await copilot.list_models_raw(self._token, self._api_url)
+                self._models = {m.id: m for m in listed}
             except copilot.CopilotError:
                 return None  # try again next time; Chat Completions meanwhile
         return self._models.get(model_id)
