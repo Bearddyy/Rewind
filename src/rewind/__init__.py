@@ -14,7 +14,7 @@ from rewind.messages import (
 from rewind.session import CutEntry, MessageEntry, Session
 from rewind.tools.base import FileTouch, Tool, ToolContext, ToolParams, ToolResult, ToolSet
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 __all__ = [
     "AssistantMessage",
