@@ -5,3 +5,6 @@ __pycache__/
 .ruff_cache/
 dist/
 evals/results/
+
+# PyPI upload token for this project, local only: UV_PUBLISH_TOKEN=$(cat .pypi-token) uv publish dist/<files>
+.pypi-token
