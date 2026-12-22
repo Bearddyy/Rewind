@@ -56,6 +56,11 @@ class ModelProfile:
     kind: Literal["openai", "copilot"] = "openai"
     """copilot: GitHub Copilot's API (extra headers; see :mod:`rewind.copilot`)."""
 
+    @property
+    def hosted(self) -> bool:
+        """Run by someone else (Copilot, a remote API), not on your machine or network."""
+        return self.kind == "copilot" or not is_local(self.base_url)
+
     def same_endpoint(self, other: ModelProfile) -> bool:
         mine = (self.kind, self.base_url, self.api_key)
         return mine == (other.kind, other.base_url, other.api_key)

@@ -18,7 +18,7 @@ from textual.widgets import OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from rewind import theme
-from rewind.display import tokens
+from rewind.display import FULL, fullness, pie, tokens
 from rewind.messages import ImagePart, UserMessage, joined_text
 from rewind.tui.images import pasted_images
 
@@ -34,11 +34,14 @@ class TopBar(Horizontal):
         yield self.title_view
         yield self.saved
 
-    def show(self, title: str, cwd: Path, saved: int) -> None:
+    def show(self, title: str, cwd: Path, saved: int, unsent: int, *, hosted: bool) -> None:
+        """``hosted``: show the prompt tokens never sent (what costs with an API), not what
+        rewinds took out of the context (what matters when it's your own memory)."""
         self.title_view.update(
             Text.assemble((title or "untitled", theme.FG), ("  " + str(cwd), theme.MUTED))
         )
-        self.saved.update(Text(f"⟲ {tokens(saved)} saved", style=theme.CYAN))
+        kept = f"{tokens(max(0, unsent))} unsent" if hosted else f"{tokens(max(0, saved))} saved"
+        self.saved.update(Text(f"⟲ {kept}", style=theme.CYAN))
 
     def rewinding(self) -> None:
         self.saved.add_class("rewinding")
@@ -74,6 +77,8 @@ class Setting(Static):
 @dataclass
 class Stats:
     context: int = 0
+    limit: int | None = None
+    """The model's context limit, where known."""
     tok_s: float | None = None
     live: bool = False
     prompt_tok_s: float | None = None
@@ -127,7 +132,14 @@ class StatusBar(Horizontal):
             parts.append(
                 (f"{stats.agents} sub-agent{'s' if stats.agents != 1 else ''}", theme.CYAN)
             )
-        parts.append((f"ctx {tokens(stats.context)}", theme.FG))
+        full = fullness(stats.context, stats.limit)
+        if full is None:
+            parts.append((f"ctx {tokens(stats.context)}", theme.FG))
+        else:
+            colour = theme.ACCENT if full >= FULL else theme.FG
+            parts.append(
+                (f"{pie(full)} ctx {tokens(stats.context)}/{tokens(stats.limit or 0)}", colour)
+            )
         if stats.tok_s is not None:
             prefix = "~" if stats.live else ""
             parts.append(

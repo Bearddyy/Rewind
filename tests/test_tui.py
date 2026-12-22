@@ -18,7 +18,7 @@ from rewind.commands import Commands
 from rewind.config import ModelProfile, Settings
 from rewind.engine import Engine, EngineConfig
 from rewind.messages import AssistantMessage, ImagePart, UserMessage, joined_text
-from rewind.provider import Provider
+from rewind.provider import ModelInfo, Provider
 from rewind.store import SessionStore
 from rewind.tools import ToolSet
 from rewind.tools import rewind as rewind_tool
@@ -50,7 +50,13 @@ def png() -> bytes:
     return out.getvalue()
 
 
-def make_app(tmp_path: Path, provider: Provider) -> tuple[RewindApp, Engine]:
+def make_app(
+    tmp_path: Path,
+    provider: Provider,
+    *,
+    base_url: str = "http://localhost:9",
+    models: Sequence[ModelInfo] = (),
+) -> tuple[RewindApp, Engine]:
     store = SessionStore(tmp_path / "data")
     info = store.create(tmp_path, memory="off", skills="off")
 
@@ -59,7 +65,7 @@ def make_app(tmp_path: Path, provider: Provider) -> tuple[RewindApp, Engine]:
 
     engine = Engine(
         EngineConfig(
-            model=ModelProfile("main", "http://unused", "fake"),
+            model=ModelProfile("main", base_url, "fake"),
             cwd=tmp_path,
             home=tmp_path / ".home",
             reflect=False,
@@ -71,7 +77,11 @@ def make_app(tmp_path: Path, provider: Provider) -> tuple[RewindApp, Engine]:
         provider_factory=factory,
     )
     commands = Commands(store, info, engine, engine.config.model, Settings.from_env())
-    return RewindApp(commands), engine
+
+    async def listed() -> list[ModelInfo]:
+        return list(models)
+
+    return RewindApp(commands, models=listed), engine
 
 
 def drive(
@@ -451,3 +461,29 @@ def test_cancelling_or_stopping_hands_queued_messages_back(tmp_path: Path) -> No
         assert not app.running
 
     drive(app, engine, script)
+
+
+def test_the_bars_show_how_full_the_context_is_and_what_rewinds_kept_out(tmp_path: Path) -> None:
+    def bars(name: str, base_url: str) -> tuple[str, str]:
+        provider = FakeProvider([AssistantMessage(content="ok")])
+        app, engine = make_app(
+            tmp_path / name,
+            provider,
+            base_url=base_url,
+            models=[ModelInfo("fake", context=1000)],
+        )
+        seen: list[tuple[str, str]] = []
+
+        async def script(pilot: Pilot[None]) -> None:
+            await settle(pilot, lambda: "fake" in app.limits)
+            app.tick()
+            await pilot.pause()
+            seen.append((str(app.top.saved.render()), str(app.status.stats.render())))
+
+        drive(app, engine, script)
+        return seen[0]
+
+    top, status = bars("local", "http://localhost:9")  # your own machine: what rewinds took out
+    assert "saved" in top and "/1.0k" in status and status.split()[0] in "○◔◑◕●"
+    top, _ = bars("hosted", "https://api.example.com/v1")  # someone else's: what was never sent
+    assert "unsent" in top

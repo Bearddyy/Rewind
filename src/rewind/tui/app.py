@@ -29,6 +29,7 @@ from rewind.engine import EngineEvent, Learned, Queued, Reflection, Review, Stre
 from rewind.history import REFLECTION_TAG, Timeline
 from rewind.learning import MODES
 from rewind.messages import AssistantMessage, ImagePart, UserMessage, joined_text
+from rewind.provider import ModelInfo
 from rewind.session import Entry, MessageEntry
 from rewind.tui.chrome import (
     Attachments,
@@ -91,8 +92,18 @@ class RewindApp(App[None]):
         Binding("ctrl+n", "next_agent", "next sub-agent", priority=True),
     ]
 
-    def __init__(self, commands: Commands) -> None:
+    def __init__(
+        self,
+        commands: Commands,
+        *,
+        models: Callable[[], Awaitable[list[ModelInfo]]] | None = None,
+    ) -> None:
+        """``models``: lists the models (for their context limits); by default, the main
+        endpoint's and Copilot's."""
         super().__init__()
+        self._models = models or self._available_models
+        self.limits: dict[str, int] = {}
+        """Context limits by model id, as listed."""
         self.commands = commands
         self.engine = commands.engine
         self.cwd = self.engine.config.cwd
@@ -133,8 +144,22 @@ class RewindApp(App[None]):
         self.engine.subscribe(self.on_engine)
         self.engine.agents.subscribe(self.on_agent)
         self.set_interval(0.25, self.tick)
+        self.run_worker(self.load_limits())
         self.refresh_chrome()
         self.composer.focus()
+
+    async def _available_models(self) -> list[ModelInfo]:
+        models, _ = await copilot.available_models(
+            self.commands.default, self.commands.settings.data_dir
+        )
+        return models
+
+    async def load_limits(self) -> None:
+        """Fetch the models' context limits (llama-swap gives one only once it's loaded)."""
+        with contextlib.suppress(Exception):
+            models = await self._models()
+            self.limits = {m.id: m.context for m in models if m.context}
+            self.refresh_chrome()
 
     @property
     def running(self) -> bool:
@@ -142,7 +167,9 @@ class RewindApp(App[None]):
 
     def refresh_chrome(self) -> None:
         info = self.commands.info
-        self.top.show(info.title, self.cwd, self.timeline.saved)
+        timeline = self.timeline
+        hosted = self.engine.config.model.hosted
+        self.top.show(info.title, self.cwd, timeline.saved, timeline.unsent, hosted=hosted)
         self.status.show_settings(
             self.commands.model,
             info.thinking,
@@ -161,6 +188,7 @@ class RewindApp(App[None]):
         if speed is not None:
             stats.tok_s = speed
         stats.context = self.engine.context_tokens()
+        stats.limit = self.limits.get(self.commands.model)
         stats.agents = sum(1 for a in self.engine.agents.agents.values() if a.status not in ENDED)
         focused = self.focused
         if isinstance(focused, AgentPane):
@@ -279,6 +307,8 @@ class RewindApp(App[None]):
             self.main.add_notes([error(f"{type(exc).__name__}: {exc}")])
         finally:
             self.turn = None
+            if self.commands.model not in self.limits:
+                self.run_worker(self.load_limits())  # loaded now, it may have one
             self.refresh_chrome()
             if self.is_running:
                 self.call_later(self.wake)
