@@ -1,5 +1,5 @@
 // Rewind. service worker: keeps the app shell available; never caches the API.
-const CACHE = "rewind-shell-v22";
+const CACHE = "rewind-shell-v23";
 const SHELL = ["/", "/static/style.css", "/static/app.js", "/static/icon.svg", "/manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {

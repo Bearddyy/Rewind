@@ -17,20 +17,20 @@
   --side-w: 270px;
 }
 
-/* Superlekka's light arcade palette: cream ground, orange ink and brown glitches. */
+/* Superlekka's orange arcade palette: orange ground, cream ink and brown glitches. */
 :root[data-scheme="arcade"] {
   color-scheme: light;
-  --bg: #f5e6c8;
-  --bg-deep: #fff8e8;
-  --fg: #e84a1c;
-  --accent: #e84a1c;
-  --accent-ink: #c43812;
-  --cyan: #712004;
-  --muted: #a65a3a;
-  --border-soft: #e84a1c;
-  --error-ink: #c43812;
+  --bg: #e84a1c;
+  --bg-deep: #c43812;
+  --fg: #f5e6c8;
+  --accent: #712004;
+  --accent-ink: #712004;
+  --cyan: #f5e6c8;
+  --muted: #f5e6c8;
+  --border-soft: #f5e6c8;
+  --error-ink: #712004;
   --shadow: #712004;
-  --scanline: rgba(113, 32, 4, 0.08);
+  --scanline: rgba(245, 230, 200, 0.12);
 }
 
 * { box-sizing: border-box; }

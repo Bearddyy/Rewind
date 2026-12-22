@@ -237,7 +237,7 @@ const MODE_HELP = {
 };
 const MODE_BARS = { learn: "▓▓", use: "▒", off: "░" };
 const THINKING = ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
-const SCHEME_COLOURS = { dos: "#0000aa", arcade: "#f5e6c8" };
+const SCHEME_COLOURS = { dos: "#0000aa", arcade: "#e84a1c" };
 
 function applyScheme(value) {
   const scheme = value === "arcade" ? "arcade" : "dos";

@@ -8,7 +8,7 @@
 try {
   if (localStorage.getItem("rewind.scheme") === "arcade") {
     document.documentElement.dataset.scheme = "arcade";
-    document.querySelector('meta[name="theme-color"]').content = "#F5E6C8";
+    document.querySelector('meta[name="theme-color"]').content = "#E84A1C";
   }
 } catch {}
 </script>
@@ -48,7 +48,7 @@ try {
           <button type="button" role="menuitem" data-action="restart"><span class="ico" data-text="↻">↻</span>restart Rewind</button>
           <div class="menu-label">colour scheme</div>
           <button type="button" role="menuitemradio" data-scheme="dos" aria-checked="true" title="VGA blue, white ink and red/cyan glitches"><span class="ico" data-text="■">■</span>DOS blue</button>
-          <button type="button" role="menuitemradio" data-scheme="arcade" aria-checked="false" title="Cream background with orange text and borders"><span class="ico" data-text="◆">◆</span>Arcade</button>
+          <button type="button" role="menuitemradio" data-scheme="arcade" aria-checked="false" title="Orange background with cream text and borders"><span class="ico" data-text="◆">◆</span>Arcade</button>
           <button type="button" role="menuitem" data-action="archive"><span class="ico" data-text="▙▟">▙▟</span>archive</button>
           <button type="button" role="menuitem" data-action="delete" class="danger"><span class="ico" data-text="▓╳">▓╳</span>delete for good</button>
         </div>
