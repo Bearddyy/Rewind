@@ -11,7 +11,9 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 DEFAULT_BASE_URL = "http://localhost:8080/v1"
-DEFAULT_MODEL = "general-nemochonk-nano"
+DEFAULT_MODEL = ""
+"""None set: new chats start on the first model the endpoint lists (see
+:func:`rewind.copilot.default_model`)."""
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
 """Tailscale's addresses (carrier-grade NAT space): machines of your own."""
 

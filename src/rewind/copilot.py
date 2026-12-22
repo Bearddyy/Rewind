@@ -18,14 +18,14 @@ import asyncio
 import json
 import os
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
 import httpx
 
-from rewind.config import ModelProfile, is_local
+from rewind.config import ModelProfile, Settings, is_local
 
 if TYPE_CHECKING:
     from rewind.provider import ModelInfo
@@ -276,7 +276,9 @@ class CopilotModel:
         return None
 
 
-async def list_models_raw(token: str, api_url: str = API_URL) -> list[CopilotModel]:
+async def list_models_raw(
+    token: str, api_url: str = API_URL, *, sort: bool = True
+) -> list[CopilotModel]:
     """The models this account may use (enabled, in the model picker)."""
     async with httpx.AsyncClient(timeout=15) as client:
         response = await client.get(f"{api_url}/models", headers=headers(token))
@@ -313,12 +315,14 @@ async def list_models_raw(token: str, api_url: str = API_URL) -> list[CopilotMod
                 max_prompt_tokens=prompt if isinstance(prompt, int) and prompt > 0 else None,
             )
         )
-    return sorted(models, key=lambda m: m.id)
+    return sorted(models, key=lambda m: m.id) if sort else models
 
 
 def resolve(main: ModelProfile, data_dir: Path, model: str | None) -> ModelProfile:
-    """The profile for a chat's model id: ``copilot/<id>`` or one on the main endpoint."""
-    if not model:
+    """The profile for a chat's model id: ``copilot/<id>`` or one on the main endpoint
+    (None: the default, ``main.model``, which may be a Copilot one too)."""
+    model = model or main.model
+    if model == main.model and not model.startswith(PREFIX):
         return main
     if not model.startswith(PREFIX):
         return ModelProfile(
@@ -342,6 +346,56 @@ def resolve(main: ModelProfile, data_dir: Path, model: str | None) -> ModelProfi
         api_key=login.token,
         kind="copilot",
     )
+
+
+class NoModel(RuntimeError):
+    """No model was set and none could be found."""
+
+
+async def default_model(main: ModelProfile, data_dir: Path) -> str:
+    """The model new chats start on when none is set (``REWIND_MODEL``, ``--model``):
+    the first the endpoint lists, else, if logged in, the first Copilot model."""
+    from rewind.provider import list_models
+
+    problems: list[str] = []
+    try:
+        listed = await list_models(main.base_url, main.api_key, sort=False, timeout=5)
+        if listed:
+            return listed[0].id
+        problems.append(f"{main.base_url} lists no models")
+    except Exception as exc:
+        problems.append(f"{main.base_url}: {type(exc).__name__}: {exc}")
+    login = load_login(data_dir)
+    if login is not None:
+        try:
+            usable = [m for m in await list_models_raw(login.token, login.api_url, sort=False)]
+            usable = [m for m in usable if m.api is not None]
+            if usable:
+                return PREFIX + usable[0].id
+            problems.append("Copilot offers no usable model")
+        except Exception as exc:
+            problems.append(f"Copilot: {exc}")
+    raise NoModel(
+        "no model set and none found ("
+        + "; ".join(problems)
+        + "). Set REWIND_MODEL or pass --model, point REWIND_BASE_URL at an endpoint, "
+        "or run `rewind login copilot`."
+    )
+
+
+async def with_default(settings: Settings, main: ModelProfile) -> tuple[Settings, ModelProfile]:
+    """``settings`` and ``main`` with a model where none was set (:func:`default_model`),
+    and Copilot roles (``REWIND_EDITOR_MODEL=copilot/<id>`` and the like) resolved."""
+    if not main.model:
+        main = replace(main, model=await default_model(main, settings.data_dir))
+    profiles: dict[str, ModelProfile] = {}
+    for name, profile in settings.profiles.items():
+        model = main.model if name == "main" or not profile.model else profile.model
+        if model.startswith(PREFIX):
+            profiles[name] = replace(resolve(main, settings.data_dir, model), name=name)
+        else:
+            profiles[name] = replace(profile, model=model)
+    return replace(settings, profiles=profiles), main
 
 
 async def available_models(main: ModelProfile, data_dir: Path) -> tuple[list[ModelInfo], list[str]]:

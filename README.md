@@ -94,7 +94,7 @@ Configuration is by environment variable:
 | variable | default |
 | --- | --- |
 | `REWIND_BASE_URL` | `http://localhost:8080/v1` |
-| `REWIND_MODEL` | `general-nemochonk-nano` |
+| `REWIND_MODEL` | the first model the endpoint lists (else, logged in, the first Copilot one) |
 | `REWIND_API_KEY` | none |
 | `REWIND_EDITOR_MODEL`, `REWIND_SELECTOR_MODEL` | same as `REWIND_MODEL` |
 | `REWIND_PYTHON` | a venv in the data directory, used by the `python` tool |

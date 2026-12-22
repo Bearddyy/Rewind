@@ -11,7 +11,7 @@ from starlette.testclient import TestClient
 from test_web import config
 
 from rewind import copilot
-from rewind.config import ModelProfile
+from rewind.config import ModelProfile, Settings
 from rewind.messages import ImagePart, UserMessage
 from rewind.provider import CompletionRequest, CopilotProvider
 from rewind.web.server import create_app
@@ -152,3 +152,43 @@ def test_where_each_github_keeps_its_apis(monkeypatch: pytest.MonkeyPatch) -> No
     # when it won't say: the documented pattern on ghe.com, else github.com's
     assert find("down.ghe.com") == "https://copilot-api.down.ghe.com"
     assert find("git.down.example") == copilot.API_URL
+
+
+def test_new_chats_default_to_the_first_model_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local: list[dict[str, object]] = [{"id": "zeta"}, {"id": "alpha"}]  # the endpoint's order
+    hosted = [
+        {"id": "embed", "model_picker_enabled": True, "supported_endpoints": ["/embeddings"]},
+        {"id": "gpt-y", "model_picker_enabled": True, "supported_endpoints": ["/responses"]},
+    ]
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "localhost":
+            return httpx.Response(200, json={"data": local})
+        return httpx.Response(200, json={"data": hosted})
+
+    real = httpx.AsyncClient
+
+    def client(**kw: object) -> httpx.AsyncClient:
+        return real(transport=httpx.MockTransport(answer), **kw)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    unset = ModelProfile("main", "http://localhost:8080/v1", "")
+
+    def default() -> str:
+        return asyncio.run(copilot.default_model(unset, tmp_path))
+
+    assert default() == "zeta"
+    local.clear()  # nothing local: Copilot's first usable model, once logged in
+    with pytest.raises(copilot.NoModel, match="rewind login copilot"):
+        default()
+    copilot.save_token(tmp_path, "gho_x", copilot.CLIENT_ID)
+    assert default() == "copilot/gpt-y"
+    # a Copilot default goes to Copilot, for the main chat and roles left unset
+    settings = Settings(profiles={"main": unset, "editor": unset}, data_dir=tmp_path)
+    settings, main = asyncio.run(copilot.with_default(settings, unset))
+    assert main.model == "copilot/gpt-y" and main.kind == "openai"  # the endpoint's own
+    assert copilot.resolve(main, tmp_path, None).kind == "copilot"
+    editor = settings.profiles["editor"]
+    assert (editor.kind, editor.model, editor.name) == ("copilot", "gpt-y", "editor")

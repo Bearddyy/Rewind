@@ -367,6 +367,11 @@ async def amain(args: argparse.Namespace) -> int:
     if args.sessions:
         list_sessions(store)
         return 0
+    try:
+        settings, main = await copilot.with_default(settings, main)
+    except (copilot.NoModel, copilot.CopilotError) as exc:
+        out(theme.paint(f"[error] {exc}", theme.ACCENT_INK))
+        return 1
     if args.resume:
         try:
             info = store.find(args.resume)
@@ -641,9 +646,12 @@ def web_main(args: argparse.Namespace) -> None:
     from rewind.web.server import ServerConfig, serve
 
     settings = Settings.from_env()
-    config = ServerConfig(
-        settings=settings, default_cwd=args.cwd.resolve(), model=_profile(settings, args)
-    )
+    try:
+        settings, main = asyncio.run(copilot.with_default(settings, _profile(settings, args)))
+    except (copilot.NoModel, copilot.CopilotError) as exc:
+        print(theme.paint(f"[error] {exc}", theme.ACCENT_INK))
+        sys.exit(1)
+    config = ServerConfig(settings=settings, default_cwd=args.cwd.resolve(), model=main)
     print(theme.banner())
     print(f"Rewind. web on http://{args.host}:{args.port}  (model {config.model.model})")
     if args.host in ("127.0.0.1", "localhost"):

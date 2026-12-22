@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import datetime
 import json
 from dataclasses import replace
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from evals import website
 from evals.core import CONDITIONS, Result, run_all, summarise
+from rewind import copilot
 from rewind.config import Settings
 
 
@@ -30,9 +32,12 @@ def main() -> None:
         print(summarise([Result(**json.loads(line)) for line in lines if line.strip()]))
         return
 
-    profile = Settings.from_env().main
+    settings = Settings.from_env()
+    profile = settings.main
     if args.model:
         profile = replace(profile, model=args.model)
+    _, profile = asyncio.run(copilot.with_default(settings, profile))
+    profile = copilot.resolve(profile, settings.data_dir, None)
     tasks = website.TASKS
     if args.tasks != "all":
         wanted = set(args.tasks.split(","))

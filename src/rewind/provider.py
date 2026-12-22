@@ -98,11 +98,17 @@ class ModelInfo:
 
 
 async def list_models(
-    base_url: str, api_key: str | None = None, *, hosted: bool = False
+    base_url: str,
+    api_key: str | None = None,
+    *,
+    hosted: bool = False,
+    sort: bool = True,
+    timeout: float = 10,
 ) -> list[ModelInfo]:
-    """The endpoint's ``/models``, with llama-swap's extra fields when present."""
+    """The endpoint's ``/models``, with llama-swap's extra fields when present; sorted
+    by id, or with ``sort=False`` in the endpoint's own order."""
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-    async with httpx.AsyncClient(timeout=10) as client:
+    async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.get(f"{base_url.rstrip('/')}/models", headers=headers)
         response.raise_for_status()
         data: Any = response.json()
@@ -129,7 +135,7 @@ async def list_models(
                 hosted=hosted,
             )
         )
-    return sorted(models, key=lambda m: m.id)
+    return sorted(models, key=lambda m: m.id) if sort else models
 
 
 def _context_length(item: Mapping[str, Any]) -> int | None:
