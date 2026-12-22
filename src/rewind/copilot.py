@@ -30,8 +30,8 @@ API_VERSION = "2026-06-01"
 PREFIX = "copilot/"
 CLIENT_ID_ENV = "REWIND_COPILOT_CLIENT_ID"
 """The GitHub OAuth app used to log in (needs the device flow enabled)."""
-CLIENT_ID: str | None = None
-"""Rewind.'s own OAuth app, once registered; until then set ``REWIND_COPILOT_CLIENT_ID``."""
+CLIENT_ID: str | None = "Ov23lieZAnNGeRjyvyRW"
+"""Rewind.'s own OAuth app (client IDs are public); ``REWIND_COPILOT_CLIENT_ID`` overrides it."""
 USER_AGENT = "rewind-harness"
 
 

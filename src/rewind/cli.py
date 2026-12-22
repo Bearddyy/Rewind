@@ -519,21 +519,36 @@ async def _plain(args: argparse.Namespace, commands: Commands) -> int:
 
 
 def login_main(argv: list[str]) -> int:
-    """``rewind login copilot``: GitHub's device flow; the token goes in the data folder."""
-    if argv != ["copilot"]:
-        print("usage: rewind login copilot")
+    """``rewind login copilot [--token]``: GitHub's device flow, or a token you already have
+    (read from stdin, or asked for without echoing it); it goes in the data folder."""
+    if argv not in (["copilot"], ["copilot", "--token"]):
+        print("usage: rewind login copilot [--token]")
         return 2
-
-    def show(url: str, code: str) -> None:
-        print(f"Open {url} and enter {theme.paint(code, theme.CYAN)} (waiting…)", flush=True)
-
     try:
-        token = asyncio.run(copilot.device_login(show))
+        if argv[1:] == ["--token"]:
+            import getpass
+
+            token = sys.stdin.readline() if not sys.stdin.isatty() else getpass.getpass("Token: ")
+            token = token.strip()
+            if not token:
+                print(theme.paint("[error] no token given", theme.ACCENT_INK))
+                return 1
+        else:
+
+            def show(url: str, code: str) -> None:
+                print(
+                    f"Open {url} and enter {theme.paint(code, theme.CYAN)} (waiting…)", flush=True
+                )
+
+            token = asyncio.run(copilot.device_login(show))
+        models = asyncio.run(copilot.list_models_raw(token))
     except copilot.CopilotError as exc:
         print(theme.paint(f"[error] {exc}", theme.ACCENT_INK))
         return 1
     path = copilot.save_token(Settings.from_env().data_dir, token)
+    usable = [m.id for m in models if m.chat]
     print(f"Logged in. Token saved to {path}; models appear as copilot/<id>.")
+    print(f"Copilot offers {len(usable)} model(s) here: {', '.join(usable) or 'none'}.")
     return 0
 
 
