@@ -250,8 +250,10 @@ class CopilotProvider(OpenAICompatible):
             from rewind.anthropic_api import AnthropicMessages
 
             if self._messages is None:
+                # Copilot bills by request, not token: the longer cache costs nothing
+                # and outlasts a pause between messages.
                 self._messages = AnthropicMessages(
-                    copilot.API_URL, self._token, copilot.headers(self._token)
+                    copilot.API_URL, self._token, copilot.headers(self._token), cache_ttl="1h"
                 )
             limit = model.max_output_tokens if model is not None else None
             return await self._messages.complete(

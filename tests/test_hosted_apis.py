@@ -62,6 +62,36 @@ def test_messages_api_shape() -> None:
     assert messages[2]["content"][0]["tool_use_id"] == "toolu_1"
 
 
+def test_cache_marks_the_users_message_and_the_end_before_rewinds_notes() -> None:
+    cache = {"type": "ephemeral", "ttl": "1h"}
+
+    def marked(*tail: Any) -> list[str]:
+        _, messages = to_anthropic(
+            [
+                SystemMessage(content="Be brief."),
+                UserMessage.of("list the files"),
+                signed_reply(),
+                ToolMessage(tool_call_id="toolu_1", name="bash", content=(TextPart(text="a"),)),
+                *tail,
+            ],
+            "claude-x",
+            cache=cache,
+        )
+        blocks = [b for m in messages for b in m["content"]]
+        assert all(b["cache_control"] == cache for b in blocks if "cache_control" in b)
+        return [b.get("text") or b["type"] for b in blocks if "cache_control" in b]
+
+    assert marked() == ["list the files", "tool_result"]
+    # a hint (gone again next request) and the end-of-turn check stay outside the mark
+    assert marked(UserMessage.of("[Rewind.] a hint")) == ["list the files", "tool_result"]
+    reply = AssistantMessage(content="a")
+    assert marked(reply, UserMessage.of("[Rewind.] check")) == ["list the files", "a"]
+    # Rewind.'s notes are never the user's message
+    assert marked(reply, UserMessage.of("thanks"), UserMessage.of("[Rewind.] x")) == ["thanks"]
+    _, plain = to_anthropic([UserMessage.of("hi")], "claude-x")
+    assert "cache_control" not in plain[0]["content"][0]
+
+
 def test_signed_thinking_goes_back_only_while_the_reply_is_unchanged() -> None:
     def blocks(reply: AssistantMessage, model: str = "claude-x") -> list[str]:
         _, messages = to_anthropic([UserMessage.of("go"), reply], model)

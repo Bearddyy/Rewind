@@ -62,16 +62,23 @@ def pick_effort(asked: object, efforts: Sequence[str]) -> str | None:
 
 
 def to_anthropic(
-    messages: Sequence[Message], model: str, *, thinking: bool = True
+    messages: Sequence[Message],
+    model: str,
+    *,
+    thinking: bool = True,
+    cache: Mapping[str, str] | None = None,
 ) -> tuple[str, list[JsonObject]]:
     """The system prompt and messages in Messages API form.
 
     Tool results join the user turn that follows them, as the API wants; a system
     message after the start becomes a note in the user turn. ``thinking=False``
-    leaves every signed thinking block out.
+    leaves every signed thinking block out. ``cache`` (a ``cache_control`` value)
+    marks the two points later requests are likely to share (see :func:`_mark_cache`).
     """
     system: list[str] = []
     out: list[JsonObject] = []
+    asked: JsonObject | None = None
+    """The last block of the user's latest message (not Rewind.'s)."""
 
     def add(role: str, blocks: list[JsonObject]) -> None:
         if not blocks:
@@ -91,7 +98,10 @@ def to_anthropic(
                 else:
                     system.append(text)
             case UserMessage(content=parts):
-                add("user", _parts(parts))
+                blocks = _parts(parts)
+                add("user", blocks)
+                if blocks and not _from_rewind(message):
+                    asked = blocks[-1]
             case AssistantMessage():
                 add("assistant", assistant_blocks(message, model, thinking=thinking))
             case ToolMessage():
@@ -105,7 +115,43 @@ def to_anthropic(
                 add("user", [result])
     if out and out[0]["role"] != "user":
         out.insert(0, {"role": "user", "content": [{"type": "text", "text": "(continuing)"}]})
+    if cache is not None:
+        _mark_cache(out, asked, messages, cache)
     return "\n\n".join(system), out
+
+
+def _from_rewind(message: UserMessage) -> bool:
+    """A hint, check or note from the harness: it starts ``[Rewind.]``."""
+    first = message.content[0] if message.content else None
+    return isinstance(first, TextPart) and first.text.startswith("[Rewind.]")
+
+
+def _mark_cache(
+    out: list[JsonObject],
+    asked: JsonObject | None,
+    messages: Sequence[Message],
+    cache: Mapping[str, str],
+) -> None:
+    """Cache breakpoints where later requests can pick up (the system prompt has its own).
+
+    The API caches a prompt up to each marked block. The end of this prompt is marked
+    short of any ``[Rewind.]`` text there: hints and the end-of-turn check go again once
+    answered, so the next request shares everything before them. The user's latest
+    message is marked too: rewinds keep what goes before the point they go back to,
+    usually that message, and the mark keeps its entry in use (and alive) all turn.
+    """
+    tail = 0  # blocks of Rewind. text at the end of the last user turn
+    for message in reversed(messages):
+        if not isinstance(message, UserMessage) or not _from_rewind(message):
+            break
+        tail += len(_parts(message.content))
+    blocks = [b for turn in out for b in cast(list[JsonObject], turn["content"])]
+    end = next(
+        (b for b in reversed(blocks[: len(blocks) - tail]) if b["type"] not in THINKING), None
+    )
+    for block in (asked, end):
+        if block is not None:
+            block["cache_control"] = dict(cache)
 
 
 def assistant_blocks(
@@ -170,8 +216,13 @@ class AnthropicMessages:
         token: str,
         headers: Mapping[str, str],
         *,
+        cache_ttl: str | None = "5m",
         client: AsyncAnthropic | None = None,
     ) -> None:
+        """``cache_ttl``: how long cached prompts last ("5m" or "1h"); None caches nothing."""
+        self._cache: dict[str, str] | None = (
+            None if cache_ttl is None else {"type": "ephemeral", "ttl": cache_ttl}
+        )
         if client is None:
             from anthropic import AsyncAnthropic
 
@@ -219,7 +270,9 @@ class AnthropicMessages:
 
         from rewind.provider import Delta
 
-        system, messages = to_anthropic(request.messages, request.model, thinking=thinking)
+        system, messages = to_anthropic(
+            request.messages, request.model, thinking=thinking, cache=self._cache
+        )
         params: JsonObject = {
             "model": request.model,
             "max_tokens": max_tokens,
@@ -227,7 +280,10 @@ class AnthropicMessages:
             "extra_headers": dict(headers),
         }
         if system:
-            params["system"] = system
+            block: JsonObject = {"type": "text", "text": system}
+            if self._cache is not None:  # tools and system: the same in every request
+                block["cache_control"] = dict(self._cache)
+            params["system"] = [block]
         if request.tools:
             params["tools"] = [
                 {"name": t.name, "description": t.description, "input_schema": t.parameters}
