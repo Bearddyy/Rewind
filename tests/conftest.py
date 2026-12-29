@@ -16,3 +16,14 @@ def any_rewind_is_worth_it() -> Iterator[None]:
     rewind_tool.MIN_SAVING = -(10**9)
     yield
     rewind_tool.MIN_SAVING = saved
+
+
+@pytest.fixture(autouse=True)
+def no_model_listing_over_the_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The board lists the endpoints' models when it opens; tests never go out for that."""
+    from rewind.board import web
+
+    async def none(*_: object, **__: object) -> tuple[list[object], list[str]]:
+        return [], []
+
+    monkeypatch.setattr(web, "list_models", none)

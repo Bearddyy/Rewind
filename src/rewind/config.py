@@ -72,10 +72,17 @@ class ModelProfile:
 class Settings:
     profiles: Mapping[str, ModelProfile]
     data_dir: Path
+    main_endpoint: ModelProfile | None = None
+    """Unresolved main endpoint profile used to resolve model selectors."""
 
     @property
     def main(self) -> ModelProfile:
         return self.profiles["main"]
+
+    @property
+    def main_base(self) -> ModelProfile:
+        """The endpoint profile to use when resolving a model ID."""
+        return self.main_endpoint or self.main
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:

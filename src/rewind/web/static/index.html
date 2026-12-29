@@ -20,6 +20,7 @@ try {
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Electrolize&display=swap">
 <link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/board.css">
 </head>
 <body>
 <div id="app">
@@ -40,7 +41,12 @@ try {
         <h1 id="title" title="Rename">Rewind.</h1>
         <div id="cwd"></div>
       </div>
+      <div id="board-title"></div>
       <div id="saved" class="glitch" title="Tokens rewinds have taken out of this chat's context" hidden></div>
+      <div id="mode" class="seg" role="tablist" aria-label="Mode">
+        <button type="button" role="tab" data-mode="chat" class="on" title="One agent, in a chat">CHAT</button>
+        <button type="button" role="tab" data-mode="board" title="A task board: an orchestrator, reviewers and workers">BOARD</button>
+      </div>
       <div class="pop-wrap">
         <button id="chat-menu" class="icon-btn glitch-btn" type="button" aria-label="Chat options" aria-haspopup="menu" title="Chat options" hidden><span class="ico" data-text="⠿">⠿</span></button>
         <div id="chat-actions" class="popover menu" role="menu" hidden>
@@ -61,6 +67,7 @@ try {
         <p>Start a chat, or pick one from the list.</p>
       </div>
     </section>
+    <section id="board" aria-label="Task board"></section>
     <section id="agents" aria-label="Sub-agents" hidden></section>
     <div id="status" hidden></div>
     <div id="toasts" aria-live="polite"></div>
@@ -81,8 +88,8 @@ try {
         </div>
       </div>
       <div class="row">
-        <label class="icon-btn attach" title="Attach images" aria-label="Attach images">
-          ⊕<input id="file" type="file" accept="image/*" multiple hidden>
+        <label class="icon-btn attach" title="Attach files or images" aria-label="Attach files or images">
+          ⊕<input id="file" type="file" multiple hidden>
         </label>
         <textarea id="input" rows="1" placeholder="> message Rewind."></textarea>
         <button id="send" class="btn send" type="submit">SEND</button>
@@ -92,5 +99,6 @@ try {
   </main>
 </div>
 <script type="module" src="/static/app.js"></script>
+<script type="module" src="/static/board.js"></script>
 </body>
 </html>

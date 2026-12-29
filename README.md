@@ -130,6 +130,50 @@ available when the chat is idle.
 
 In the plain REPL, `@image.png` attaches an image and Ctrl+C interrupts a turn.
 
+## Task board
+
+`rewind board` runs several agents on one project. An orchestrator plans the work as tasks, workers
+take them, and anything that goes wrong is escalated to the orchestrator, and only then to you.
+
+```
+rewind board "Build a markdown-to-HTML converter"   # quiet: the orchestrator plans and decides
+rewind board                                         # chat with the orchestrator while it runs
+rewind board status | watch | answer 3 "use sqlite"  # what's on the board / follow the agents / reply
+```
+
+The web app has the same thing: the **CHAT | BOARD** switch in the top bar shows the tasks in
+columns (proposed, blocked, queued, active, done), the orchestrator's chat, and a live pane for
+each working agent. **⚙ SETUP** holds:
+
+- **Project folder**: point the board at another folder (each keeps its own tasks).
+- **Orchestrator**: its model. The dropdowns offer every model the chat can use: your endpoint's,
+  the ones in `board.toml`, and GitHub Copilot's if you are logged in.
+- **Workers**: a list of models and how many seats each gets (the **+** adds another), so you can
+  mix endpoints, for example four seats on one machine and four on another. A ready task goes to a
+  free worker on the endpoint with the fewest busy, and runs on that worker's model. Picking a
+  model on a task pins it instead.
+
+Each worker gets its own git branch and checkout, runs your tests (`test_cmd`) and merges only
+when they pass. A repo with no commits gets a first commit automatically. State is kept in
+`<project>/.rewind/`, which is kept out of git.
+
+Endpoints and limits go in `~/.config/rewind/board.toml` (or `<project>/.rewind/board.toml`).
+Credentials stay in this file or in an environment variable, never in the web page:
+
+```toml
+[board]
+test_cmd = "pytest -q"
+
+[models.other-pc]
+base_url = "http://other-pc.example:8080/v1"
+model = "some-model"
+api_key_env = "OTHER_PC_KEY"   # optional
+max_seats = 4                  # how many agents that endpoint serves at once
+
+[board.main_seat_caps]         # per-model caps on your main endpoint
+"some-local-model" = 6
+```
+
 ## How the context stays clean
 
 The session is an append-only JSONL log. What the model sees is a *view* of it.

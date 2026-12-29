@@ -12,6 +12,7 @@ import contextlib
 import json
 import os
 import shlex
+import shutil
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass, replace
@@ -20,6 +21,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
 from starlette.applications import Starlette
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
@@ -53,7 +56,7 @@ from rewind.engine import (
 )
 from rewind.history import Timeline
 from rewind.learning import Mode
-from rewind.messages import ImagePart, UserMessage, joined_text
+from rewind.messages import ImagePart, UserMessage, joined_text, new_id
 from rewind.plugins import load_plugins, reload_tools
 from rewind.provider import OpenAICompatible
 from rewind.session import CutEntry, Entry, MessageEntry, Session
@@ -73,6 +76,8 @@ class _Revalidated(StaticFiles):
 
 
 TITLE_CHARS = 60
+MAX_UPLOAD_FILE_BYTES = 50 * 1024 * 1024
+MAX_UPLOAD_TOTAL_BYTES = 100 * 1024 * 1024
 
 
 class ImageIn(BaseModel):
@@ -494,7 +499,62 @@ class ChatManager:
 
 
 def create_app(config: ServerConfig) -> Starlette:
+    from rewind.board.models import BoardError
+    from rewind.board.projects import ProjectBook
+    from rewind.board.web import BoardService, routes_for  # the task board: made on first use
+
     manager = ChatManager(config)
+    board: BoardService | None = None
+    book = ProjectBook(config.default_cwd, config.settings.data_dir)
+    board_dir = book.current()
+
+    def make_board(folder: Path) -> BoardService:
+        return BoardService(
+            folder, config.settings, config.model, provider_factory=config.provider_factory
+        )
+
+    def get_board() -> BoardService:
+        nonlocal board
+        if board is None:
+            board = make_board(board_dir)
+        return board
+
+    async def switch_board(text: str) -> BoardService:
+        """Point the board at another folder: the old one is closed, the new one opened."""
+        nonlocal board, board_dir
+        target = book.resolve(text)
+        old = get_board()
+        if target == board_dir:
+            return old
+        if old.running or old.chat_busy:
+            raise BoardError(
+                "Pause the board and stop the orchestrator's answer before changing folder "
+                "(they are working in the current one)."
+            )
+        fresh = make_board(target)
+        await fresh.open()
+        fresh.inherit_setup(old)
+        board, board_dir = fresh, target
+        book.remember(target)
+        old.hub.publish({"t": "project", "path": str(target)})  # other open pages follow
+        await old.close()
+        return fresh
+
+    async def board_projects(_: Request) -> Response:
+        return JSONResponse(book.listing(board_dir))
+
+    async def set_board_project(request: Request) -> Response:
+        try:
+            body: Any = await request.json()
+            raw: dict[str, Any] = body if isinstance(body, dict) else {}  # type: ignore[assignment]
+            path = raw.get("path")
+            if not isinstance(path, str):
+                raise BoardError("path must be a string")
+            fresh = await switch_board(path)
+            await fresh.open()
+        except (BoardError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({**book.listing(board_dir), "state": fresh.state()})
 
     async def index(_: Request) -> Response:
         return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
@@ -630,14 +690,35 @@ def create_app(config: ServerConfig) -> Starlette:
         chat = await _chat(request)
         if isinstance(chat, Response):
             return chat
-        try:
-            body = MessageIn.model_validate(await _body(request))
-        except ValidationError as exc:
-            return _error(str(exc), 400)
+        uploads: list[UploadFile] = []
+        if request.headers.get("content-type", "").startswith("multipart/form-data"):
+            try:
+                form = await request.form()
+                text = form.get("text", "")
+                raw_images = form.get("images", "[]")
+                if not isinstance(text, str) or not isinstance(raw_images, str):
+                    raise ValueError("invalid multipart message")
+                fields = form.getlist("files")
+                if not all(isinstance(item, UploadFile) for item in fields):
+                    raise ValueError("files must be uploaded as files")
+                uploads = fields  # pyright: ignore[reportAssignmentType]
+                body = MessageIn.model_validate({"text": text, "images": json.loads(raw_images)})
+            except (MultiPartException, ValidationError, ValueError) as exc:
+                return _error(str(exc), 400)
+        else:
+            try:
+                body = MessageIn.model_validate(await _body(request))
+            except ValidationError as exc:
+                return _error(str(exc), 400)
         images = [ImagePart(media_type=i.media_type, data=i.data) for i in body.images]
-        if not body.text.strip() and not images:
+        try:
+            paths = await _save_uploads(chat, uploads)
+        except (OSError, ValueError) as exc:
+            return _error(str(exc), 400)
+        text = body.text + _file_list(paths)
+        if not text.strip() and not images:
             return _error("empty message", 400)
-        message = UserMessage.of(body.text, images)
+        message = UserMessage.of(text, images)
         if chat.running:  # it goes in at the turn's next step
             return _json({"ok": True, "queued": chat.engine.queue(message)}, 202)
         await manager.send(chat, message)
@@ -758,8 +839,13 @@ def create_app(config: ServerConfig) -> Starlette:
             yield
         finally:
             await manager.close_all()
+            if board is not None:
+                await board.close()
 
     routes = [
+        Route("/api/board/projects", board_projects, methods=["GET"]),
+        Route("/api/board/project", set_board_project, methods=["POST"]),
+        *routes_for(get_board),
         Route("/", index),
         Route("/sw.js", service_worker),
         Route("/manifest.webmanifest", manifest),
@@ -783,6 +869,44 @@ def create_app(config: ServerConfig) -> Starlette:
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.manager = manager
     return app
+
+
+async def _save_uploads(chat: Chat, uploads: list[UploadFile]) -> list[Path]:
+    """Save multipart files in the chat's private scratch directory. Keeping them with
+    the session means queueing, archiving and deleting a chat all handle the files with
+    its other data."""
+    if not uploads:
+        return []
+    directory = chat.engine.data_dir / "uploads" / new_id()
+    paths: list[Path] = []
+    total = 0
+    try:
+        for index, upload in enumerate(uploads):
+            original = upload.filename or f"file-{index + 1}"
+            name = Path(original).name.replace("\r", " ").replace("\n", " ")
+            if not name or name in (".", "..") or "\0" in name:
+                raise ValueError(f"invalid upload filename: {original!r}")
+            data = await upload.read(MAX_UPLOAD_FILE_BYTES + 1)
+            if len(data) > MAX_UPLOAD_FILE_BYTES:
+                raise ValueError(f"{name} is larger than 50 MiB")
+            total += len(data)
+            if total > MAX_UPLOAD_TOTAL_BYTES:
+                raise ValueError("the files are larger than 100 MiB in total")
+            target = directory / str(index) / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            paths.append(target)
+    except Exception:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    return paths
+
+
+def _file_list(paths: list[Path]) -> str:
+    if not paths:
+        return ""
+    listing = "\n".join(f"- {path}" for path in paths)
+    return f"\n\nUploaded files (use these absolute paths):\n{listing}"
 
 
 async def _body(request: Request) -> Mapping[str, Any]:

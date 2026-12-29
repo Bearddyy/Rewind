@@ -28,6 +28,8 @@ const state = {
   defaultModel: "",
   source: null,
   pending: [], // images waiting to be sent: {media_type, data, url}
+  files: [], // non-image File objects, uploaded when the message is sent
+  uploading: false,
   defaultCwd: "",
   editing: null, // {id, text}: a message being edited (kept across redraws)
 };
@@ -492,8 +494,9 @@ function renderStatus() {
     status.hidden = true;
   }
   const send = $("#send");
-  send.textContent = state.running ? "QUEUE" : "SEND";
+  send.textContent = state.uploading ? "UPLOAD" : state.running ? "QUEUE" : "SEND";
   send.title = state.running ? "Goes in when the agent's current step ends (it keeps working)" : "";
+  send.disabled = state.uploading;
   $("#stop").hidden = !state.running;
 }
 
@@ -1205,24 +1208,45 @@ async function deleteChat() {
 
 async function send(event) {
   event?.preventDefault();
+  if (state.uploading) return;
   const input = $("#input");
   const text = input.value;
-  if (!text.trim() && !state.pending.length) return; // while running, the server queues it
-  if (!state.current) {
-    const info = await api("POST", "/api/sessions", prefs());
-    state.sessions.unshift(info);
-    openSession(info.id);
-  }
-  const images = state.pending.map(({ media_type, data }) => ({ media_type, data }));
-  input.value = "";
-  state.pending = [];
-  renderAttachments();
-  autosize();
+  const pending = state.pending;
+  const files = state.files;
+  if (!text.trim() && !pending.length && !files.length) return; // while running, the server queues it
+  state.uploading = true;
+  renderStatus();
   try {
-    await api("POST", `/api/sessions/${state.current}/messages`, { text, images });
+    if (!state.current) {
+      const info = await api("POST", "/api/sessions", prefs());
+      state.sessions.unshift(info);
+      openSession(info.id);
+    }
+    const sessionId = state.current;
+    const images = pending.map(({ media_type, data }) => ({ media_type, data }));
+    const body = new FormData();
+    body.append("text", text);
+    body.append("images", JSON.stringify(images));
+    for (const file of files) body.append("files", file, file.name);
+    const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      method: "POST",
+      body,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || response.statusText);
+    input.value = "";
+    state.pending = [];
+    state.files = [];
+    renderAttachments();
+    autosize();
   } catch (error) {
     input.value = text;
+    state.pending = pending;
+    state.files = files;
     state.error = error.message;
+    renderAttachments();
+  } finally {
+    state.uploading = false;
     renderStatus();
   }
 }
@@ -1261,7 +1285,10 @@ async function shrink(file) {
 
 async function addFiles(files) {
   for (const file of files) {
-    if (!file.type.startsWith("image/")) continue;
+    if (!file.type.startsWith("image/")) {
+      state.files.push(file);
+      continue;
+    }
     try {
       state.pending.push(await shrink(file));
     } catch (error) {
@@ -1307,24 +1334,37 @@ async function unqueue(q) {
 }
 
 function renderAttachments() {
-  $("#attachments").replaceChildren(
-    ...state.pending.map((image, index) =>
-      el(
-        "div",
-        { class: "thumb" },
-        el("img", { src: `data:${image.media_type};base64,${image.data}`, alt: "attachment" }),
-        el("button", {
-          type: "button",
-          "aria-label": "Remove",
-          text: "×",
-          onclick: () => {
-            state.pending.splice(index, 1);
-            renderAttachments();
-          },
-        })
-      )
+  const remove = (list, index) => {
+    list.splice(index, 1);
+    renderAttachments();
+  };
+  const thumbs = state.pending.map((image, index) =>
+    el(
+      "div",
+      { class: "thumb" },
+      el("img", { src: `data:${image.media_type};base64,${image.data}`, alt: "attachment" }),
+      el("button", {
+        type: "button",
+        "aria-label": "Remove",
+        text: "×",
+        onclick: () => remove(state.pending, index),
+      })
     )
   );
+  const files = state.files.map((file, index) =>
+    el(
+      "div",
+      { class: "file-chip" },
+      el("span", { text: `▤ ${file.name} (${file.size} B) ` }),
+      el("button", {
+        type: "button",
+        "aria-label": `Remove ${file.name}`,
+        text: "×",
+        onclick: () => remove(state.files, index),
+      })
+    )
+  );
+  $("#attachments").replaceChildren(...thumbs, ...files);
 }
 
 // ------------------------------------------------------------------ wiring

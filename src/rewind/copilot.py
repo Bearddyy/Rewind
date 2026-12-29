@@ -395,7 +395,7 @@ async def with_default(settings: Settings, main: ModelProfile) -> tuple[Settings
             profiles[name] = replace(resolve(main, settings.data_dir, model), name=name)
         else:
             profiles[name] = replace(profile, model=model)
-    return replace(settings, profiles=profiles), main
+    return replace(settings, profiles=profiles, main_endpoint=main), main
 
 
 async def available_models(main: ModelProfile, data_dir: Path) -> tuple[list[ModelInfo], list[str]]:

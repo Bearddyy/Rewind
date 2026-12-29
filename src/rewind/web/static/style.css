@@ -476,6 +476,17 @@ img.shot { max-width: min(100%, 420px); border: 2px solid var(--fg); display: bl
   background: var(--accent); border: none; color: var(--bg);
   width: 20px; height: 20px; line-height: 20px; padding: 0; cursor: pointer;
 }
+.file-chip {
+  display: flex; align-items: center; gap: 4px;
+  max-width: 100%; padding: 4px 6px;
+  border: 1px dashed var(--cyan); color: var(--cyan);
+  font: 12px var(--mono);
+}
+.file-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-chip button {
+  flex: none; background: none; border: 1px solid var(--accent); color: var(--accent);
+  width: 20px; height: 20px; line-height: 18px; padding: 0; cursor: pointer;
+}
 
 /* ---------------------------------------------------------------- glitch */
 .glitch { position: relative; display: inline-block; }

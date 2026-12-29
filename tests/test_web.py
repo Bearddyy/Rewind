@@ -47,6 +47,53 @@ def test_rest_lifecycle(tmp_path: Path) -> None:
         assert (tmp_path / "data" / "sessions" / "archive" / f"{created['id']}.meta.json").exists()
 
 
+def test_file_upload_is_saved_and_added_to_the_message(tmp_path: Path) -> None:
+    provider = FakeProvider([says(text="done")])
+    app = create_app(config(tmp_path, provider))
+    with TestClient(app) as client:
+        chat = client.post("/api/sessions", json={"check": False}).json()
+        response = client.post(
+            f"/api/sessions/{chat['id']}/messages",
+            data={"text": "Summarize these files.", "images": "[]"},
+            files=[
+                ("files", ("notes.txt", b"hello upload", "text/plain")),
+                ("files", ("notes.txt", b"second upload", "text/plain")),
+            ],
+        )
+        assert response.status_code == 202, response.text
+        live = app.state.manager.chats[chat["id"]]
+        assert live.task is not None
+
+        async def wait_for_turn() -> None:
+            await live.task
+
+        client.portal.call(wait_for_turn)  # type: ignore[attr-defined]
+        user = next(m for m in live.session.messages() if m.role == "user")
+        text = joined_text(user.content)
+        assert text.startswith("Summarize these files.")
+        paths = [line[2:] for line in text.splitlines() if line.startswith("- ")]
+        assert len(paths) == 2
+        assert Path(paths[0]).read_bytes() == b"hello upload"
+        assert Path(paths[1]).read_bytes() == b"second upload"
+        assert [Path(path).name for path in paths] == ["notes.txt", "notes.txt"]
+        assert len({Path(path).parent for path in paths}) == 2  # equal names cannot overwrite
+
+
+def test_file_upload_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("rewind.web.server.MAX_UPLOAD_FILE_BYTES", 4)
+    app = create_app(config(tmp_path, FakeProvider([])))
+    with TestClient(app) as client:
+        chat = client.post("/api/sessions", json={}).json()
+        response = client.post(
+            f"/api/sessions/{chat['id']}/messages",
+            data={"text": "Read it"},
+            files={"files": ("large.txt", b"12345", "text/plain")},
+        )
+        assert response.status_code == 400
+        assert "larger than" in response.json()["error"]
+        assert not app.state.manager.chats[chat["id"]].session.messages()
+
+
 def test_delete_removes_a_chat_for_good(tmp_path: Path) -> None:
     provider = FakeProvider([says(text="hi")])
     app = create_app(config(tmp_path, provider))

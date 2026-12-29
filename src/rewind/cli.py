@@ -631,6 +631,10 @@ def main() -> None:
         sys.exit(login_main(sys.argv[2:]))
     if sys.argv[1:2] == ["restart"]:
         sys.exit(restart_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["board"]:
+        from rewind.board.cli import board_main
+
+        sys.exit(board_main(sys.argv[2:]))
     if sys.argv[1:2] == ["web"]:
         web_main(build_web_parser().parse_args(sys.argv[2:]))
         return

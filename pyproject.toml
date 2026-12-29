@@ -12,6 +12,7 @@ dependencies = [
     "beautifulsoup4>=4.12",
     "playwright>=1.40",
     "starlette>=0.40",
+    "python-multipart>=0.0.9",
     "uvicorn>=0.30",
     "textual>=8.2",
     "pillow>=11",
